@@ -5,6 +5,8 @@ target/
 dist/
 .blood/
 *.exe
+!releases/
+!releases/**
 *.msi
 *.zip
 *.cab

@@ -8,6 +8,11 @@
 
 Repository: [github.com/julian-schulte/crimson-tree](https://github.com/julian-schulte/crimson-tree)
 
+## Download (Windows x64)
+
+- **Installer (v0.1.0):** [`releases/v0.1.0/CrimsonTree-0.1.0-Setup.exe`](releases/v0.1.0/CrimsonTree-0.1.0-Setup.exe) (self-contained ~2.2 MB GUI setup — installs to `%LOCALAPPDATA%\Programs\CrimsonTree`, creates Start Menu & Desktop shortcuts with the CrimsonTree icon, and registers clean uninstall in Windows Settings -> Apps)
+- **Checksums:** [`releases/v0.1.0/SHA256SUMS.txt`](releases/v0.1.0/SHA256SUMS.txt)
+
 ## Highlights
 
 - **100% Native Blood (`v0.0.28`)**: Built with Blood's first-party `ui`, `ui.app`, `image`, `regex`, and `csv` packages — memory-safe without a garbage collector, compiled straight to a compact `~3.6 MB` native Windows GUI binary (`/SUBSYSTEM:WINDOWS`, zero console window).
