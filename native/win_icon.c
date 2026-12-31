@@ -40,7 +40,11 @@ int32_t ct_set_window_icon(const uint8_t *path_utf8, size_t path_len) {
     ctx.pid = GetCurrentProcessId();
     ctx.found = NULL;
     EnumWindows(enum_proc, (LPARAM)&ctx);
-    if (!ctx.found) return 0;
+    if (!ctx.found) {
+        if (h_big) DestroyIcon(h_big);
+        if (h_small) DestroyIcon(h_small);
+        return 0;
+    }
 
     if (h_big) {
         SendMessageW(ctx.found, WM_SETICON, ICON_BIG, (LPARAM)h_big);

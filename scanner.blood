@@ -168,9 +168,9 @@ pub fn pick_folder_dialog() -> Option<str> needs { std.sys.Process } {
 /// Opens a native Windows Save File dialog and returns the chosen path.
 pub fn save_file_dialog(default_name: str, ext: str) -> Option<str> needs { std.sys.Process } {
     if std.os.target_os() != 2u8 { return .None }
-    let safe_name = default_name.replace("'", "")
-    let safe_ext = ext.replace("'", "")
-    let script = "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.SaveFileDialog; $$d.FileName = '${safe_name}'; $$d.Filter = '${safe_ext}|*.${safe_ext}'; if ($$d.ShowDialog() -eq 'OK') { $$d.FileName }"
+    let name_b64 = std.enc.base64_str(std.bytes.of_str(default_name).view_of(), .Standard)
+    let ext_b64 = std.enc.base64_str(std.bytes.of_str(ext).view_of(), .Standard)
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $$n = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${name_b64}')); $$x = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${ext_b64}')); $$d = New-Object System.Windows.Forms.SaveFileDialog; $$d.FileName = $$n; $$d.Filter = ($$x + '|*.' + $$x); if ($$d.ShowDialog() -eq 'OK') { $$d.FileName }"
     let res = run_ps(script)
     if res.is_empty() { .None } else { .Some(move res) }
 }
@@ -223,12 +223,30 @@ pub fn save_always_admin(exe_path: str, enabled: bool) needs { std.sys.Env, std.
     }
 }
 
+/// Safely quotes a single Windows command-line argument for `CommandLineToArgvW` (handles trailing `\`).
+pub fn quote_win_arg(raw: str) -> str {
+    let clean = raw.replace("\"", "").replace("\r", "").replace("\n", "")
+    let bs_count: u64 = 0u64
+    let idx = clean.len()
+    while idx > 0u64 && clean.byte(idx - 1u64) == 92u8 {
+        bs_count += 1u64
+        idx -= 1u64
+    }
+    let out = "\"${clean}"
+    for _ in 0..bs_count {
+        out.push("\\")
+    }
+    out.push("\"")
+    out
+}
+
 /// Relaunches CrimsonTree with UAC Administrator privileges targeting `target_path`.
 pub fn relaunch_as_admin(exe_path: str, target_path: str) -> bool needs { std.sys.Process } {
     if std.os.target_os() != 2u8 || exe_path.is_empty() { return false }
     let exe_b64 = std.enc.base64_str(std.bytes.of_str(normalize_windows_path(exe_path)).view_of(), .Standard)
-    let arg_b64 = std.enc.base64_str(std.bytes.of_str(normalize_windows_path(target_path)).view_of(), .Standard)
-    let script = "$$e = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$a = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${arg_b64}')); Start-Process -FilePath $$e -ArgumentList ('\"' + $$a + '\"') -Verb RunAs; 'OK'"
+    let quoted_arg = quote_win_arg(normalize_windows_path(target_path))
+    let arg_b64 = std.enc.base64_str(std.bytes.of_str(quoted_arg).view_of(), .Standard)
+    let script = "$$e = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$a = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${arg_b64}')); Start-Process -FilePath $$e -ArgumentList $$a -Verb RunAs; 'OK'"
     run_ps(script) == "OK"
 }
 

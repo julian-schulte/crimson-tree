@@ -2184,7 +2184,7 @@ priv fn draw_pre_scan_admin_modal(s: AppState, target_path: str, mut v: ui.View<
     let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
 
     v.col("psa_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("psa_card", ui.Box { w: .Fixed { pt: 540.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
+        v.col("psa_card", ui.Box { w: .Fixed { pt: 600.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
             v.row("psah", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.text("psat", s.i18n.t("admin.preScanTitle"), title_st)
                 v.space()
@@ -2216,7 +2216,7 @@ priv fn draw_admin_prompt_modal(s: AppState, mut v: ui.View<Msg>) {
     let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
 
     v.col("ap_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("ap_card", ui.Box { w: .Fixed { pt: 540.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
+        v.col("ap_card", ui.Box { w: .Fixed { pt: 600.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
             v.text("apt", s.i18n.t("admin.promptTitle"), title_st)
             v.text("apb", s.i18n.tp("admin.promptBody", denied), body_st)
             draw_switch_row(mut v, "ap_alw", s.i18n.t("admin.alwaysAdmin"), s.always_admin, .ToggleAlwaysAdmin)
