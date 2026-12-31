@@ -175,7 +175,12 @@
     "restartNow": "Restart as Admin",
     "continueLimited": "Continue Anyway",
     "viewErrors": "View Errors",
-    "dontAskSession": "Don't prompt again this session"
+    "dontAskSession": "Don't prompt again this session",
+    "preScanTitle": "Scan as Administrator?",
+    "preScanBody": "CrimsonTree is running without Administrator privileges. Protected system folders in {{path}} may be skipped. Restart as Administrator now?",
+    "alwaysAdmin": "Always run as Administrator",
+    "alwaysAdminHint": "Automatically launch CrimsonTree with Administrator privileges on startup.",
+    "scanWithoutAdmin": "Scan Without Admin"
   },
   "context": {
     "openExplorer": "Open in Explorer",

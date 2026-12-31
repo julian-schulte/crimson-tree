@@ -1,0 +1,592 @@
+namespace crimson_tree
+
+pub const ISO_SECTOR_BYTES: u64 = 2048u64
+pub const LARGE_ELEMENT_PCT_THRESHOLD: f64 = 15.0
+
+pub struct FsNode {
+    pub id: u64
+    pub parent: Option<u64>
+    pub name: str
+    pub path: str
+    pub is_dir: bool
+    pub depth: u32
+    pub size: u64
+    pub allocated: u64
+    pub optical_size: u64
+    pub file_count: u64
+    pub folder_count: u64
+    pub subdirs: Vec<u64>
+    pub direct_files: Vec<u64>
+    pub modified_sec: i64
+    pub created_sec: i64
+    pub attr_string: str
+    pub is_compressed: bool
+    pub is_partially_compressed: bool
+    pub extension: str
+    pub file_type: str
+}
+
+@derive(Copy)
+pub struct NodeMetrics {
+    pub size: u64 = 0u64
+    pub allocated: u64 = 0u64
+    pub optical_size: u64 = 0u64
+    pub file_count: u64 = 0u64
+    pub folder_count: u64 = 0u64
+    pub visible: bool = false
+}
+
+pub struct ScanError {
+    pub path: str
+    pub message: str
+    pub is_access_denied: bool
+}
+
+pub struct DriveInfo {
+    pub path: str
+    pub letter: str
+    pub label: str
+    pub fs_name: str
+    pub total_bytes: u64
+    pub free_bytes: u64
+    pub cluster_size: u64
+}
+
+pub fn DriveInfo.used_bytes(d: DriveInfo) -> u64 {
+    if d.total_bytes > d.free_bytes { d.total_bytes - d.free_bytes } else { 0u64 }
+}
+
+pub fn DriveInfo.used_ratio(d: DriveInfo) -> f32 {
+    if d.total_bytes == 0u64 { return 0.0 }
+    (d.used_bytes().to_f64() / d.total_bytes.to_f64()).to_f32()
+}
+
+pub struct ScanTree {
+    pub root_path: str
+    pub nodes: Vec<FsNode>
+    pub root_id: Option<u64>
+    pub cluster_size: u64
+    pub drive_total: u64
+    pub drive_free: u64
+    pub errors: Vec<ScanError>
+    pub elapsed_ms: u64
+    pub complete: bool
+    pub stopped: bool
+}
+
+pub fn ScanTree.empty(root_path: str) -> ScanTree {
+    ScanTree {
+        root_path: root_path.clone(),
+        nodes: [],
+        root_id: .None,
+        cluster_size: 4096u64,
+        drive_total: 0u64,
+        drive_free: 0u64,
+        errors: [],
+        elapsed_ms: 0u64,
+        complete: false,
+        stopped: false,
+    }
+}
+
+pub fn ScanTree.total_files(t: ScanTree) -> u64 {
+    let .Some(r) = t.root_id else { return 0u64 }
+    if t.nodes.get_view(r) is .Some(n) { n.file_count } else { 0u64 }
+}
+
+pub fn ScanTree.total_folders(t: ScanTree) -> u64 {
+    let .Some(r) = t.root_id else { return 0u64 }
+    if t.nodes.get_view(r) is .Some(n) { n.folder_count } else { 0u64 }
+}
+
+pub fn ScanTree.access_denied_count(t: ScanTree) -> u64 {
+    let count: u64 = 0u64
+    for e in t.errors {
+        if e.is_access_denied { count += 1u64 }
+    }
+    count
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayMode {
+    Allocated,
+    Size,
+    FileCount,
+    Percent,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SizeUnit {
+    Auto,
+    Tb,
+    Gb,
+    Mb,
+    Kb,
+    B,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColumnId {
+    Size,
+    Allocated,
+    Files,
+    Folders,
+    Percent,
+    Modified,
+    Compression,
+    Attributes,
+    FileType,
+    AvgSize,
+    DirLevel,
+    PathLen,
+    Optical,
+}
+
+pub fn column_i18n_key(col: ColumnId) -> str {
+    match col {
+        .Size => "columns.size"
+        .Allocated => "columns.allocated"
+        .Files => "columns.files"
+        .Folders => "columns.folders"
+        .Percent => "columns.percent"
+        .Modified => "columns.modified"
+        .Compression => "columns.compression"
+        .Attributes => "columns.attributes"
+        .FileType => "columns.fileType"
+        .AvgSize => "columns.avgSize"
+        .DirLevel => "columns.dirLevel"
+        .PathLen => "columns.pathLen"
+        .Optical => "columns.optical"
+    }
+}
+
+pub fn column_width(col: ColumnId) -> f32 {
+    match col {
+        .Size | .Allocated | .Optical | .AvgSize => 94.0
+        .Files => 92.0
+        .Folders => 84.0
+        .Percent => 144.0
+        .Modified => 104.0
+        .Compression | .DirLevel | .PathLen => 68.0
+        .Attributes => 74.0
+        .FileType => 104.0
+    }
+}
+
+pub fn column_right_aligned(col: ColumnId) -> bool {
+    match col {
+        .Modified | .Attributes | .FileType => false
+        _ => true
+    }
+}
+
+pub fn simple_columns() -> Vec<ColumnId> {
+    let cols: Vec<ColumnId> = []
+    cols.push(.Allocated)
+    cols.push(.Percent)
+    cols.push(.Files)
+    cols
+}
+
+pub fn advanced_columns() -> Vec<ColumnId> {
+    let cols: Vec<ColumnId> = []
+    cols.push(.Allocated)
+    cols.push(.Size)
+    cols.push(.Percent)
+    cols.push(.Files)
+    cols.push(.Folders)
+    cols.push(.Modified)
+    cols
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortColumn {
+    Name,
+    Col { col: ColumnId },
+}
+
+@derive(Copy, Eq, Show)
+pub struct SortState {
+    pub column: SortColumn = SortColumn.Col { col: ColumnId.Allocated }
+    pub descending: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterTarget {
+    FileName,
+    FolderName,
+    FullPath,
+    Extension,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterOp {
+    WildcardInclude,
+    WildcardExclude,
+    RegexInclude,
+    RegexExclude,
+    ExactInclude,
+    ExactExclude,
+}
+
+pub fn filter_op_is_include(op: FilterOp) -> bool {
+    match op {
+        .WildcardInclude | .RegexInclude | .ExactInclude => true
+        _ => false
+    }
+}
+
+pub struct FilterRule {
+    pub enabled: bool = true
+    pub target: FilterTarget = .FileName
+    pub op: FilterOp = .WildcardExclude
+    pub pattern: str = ""
+}
+
+pub fn compute_metrics(tree: ScanTree, rules: Vec<FilterRule>, hide_empty: bool) -> (Vec<NodeMetrics>, u64) {
+    let n = tree.nodes.len()
+    let metrics: Vec<NodeMetrics> = Vec.filled<NodeMetrics>(n, NodeMetrics {})
+    let has_include = false
+    let active_count: u64 = 0u64
+    for r in rules {
+        if r.enabled && !r.pattern.trim().is_empty() {
+            active_count += 1u64
+            if filter_op_is_include(r.op) { has_include = true }
+        }
+    }
+    let has_rules = active_count > 0u64
+    let excluded: u64 = 0u64
+
+    // O(N) zero-recursion fast path when no filter or hide-empty rule is active
+    if !has_rules && !hide_empty {
+        for i in 0..n {
+            let nd = tree.nodes[i]
+            metrics[i] = NodeMetrics {
+                size: nd.size,
+                allocated: nd.allocated,
+                optical_size: nd.optical_size,
+                file_count: nd.file_count,
+                folder_count: nd.folder_count,
+                visible: true,
+            }
+        }
+        return (move metrics, 0u64)
+    }
+
+    if tree.root_id is .Some(root) {
+        // Iterative post-order traversal (stack-safe for arbitrarily deep directory trees)
+        let stack_id: Vec<u64> = []
+        let stack_done: Vec<bool> = []
+        stack_id.push(root)
+        stack_done.push(false)
+
+        while !stack_id.is_empty() {
+            let id = try { stack_id.pop()? } catch { std.NotFound { .. } => break }
+            let done = try { stack_done.pop()? } catch { std.NotFound { .. } => break }
+            let .Some(node) = tree.nodes.get_view(id) else { continue }
+
+            if !node.is_dir {
+                let ok = if !has_rules { true } else { matches_rules(node, rules, has_include) }
+                if ok {
+                    metrics[id] = NodeMetrics {
+                        size: node.size,
+                        allocated: node.allocated,
+                        optical_size: node.optical_size,
+                        file_count: 1u64,
+                        folder_count: 0u64,
+                        visible: true,
+                    }
+                } else {
+                    excluded += 1u64
+                    metrics[id] = NodeMetrics { visible: false }
+                }
+                continue
+            }
+
+            if !done {
+                if has_rules && folder_excluded(node, rules) {
+                    excluded += node.file_count
+                    metrics[id] = NodeMetrics { visible: false }
+                    continue
+                }
+                stack_id.push(id)
+                stack_done.push(true)
+                for fid in node.direct_files {
+                    stack_id.push(fid)
+                    stack_done.push(false)
+                }
+                for did in node.subdirs {
+                    stack_id.push(did)
+                    stack_done.push(false)
+                }
+            } else {
+                let size: u64 = 0u64
+                let allocated: u64 = 0u64
+                let optical: u64 = 0u64
+                let files: u64 = 0u64
+                let folders: u64 = 0u64
+
+                for fid in node.direct_files {
+                    let fm = metrics[fid]
+                    if fm.visible {
+                        size += fm.size
+                        allocated += fm.allocated
+                        optical += fm.optical_size
+                        files += fm.file_count
+                    }
+                }
+                for did in node.subdirs {
+                    let dm = metrics[did]
+                    if dm.visible {
+                        size += dm.size
+                        allocated += dm.allocated
+                        optical += dm.optical_size
+                        files += dm.file_count
+                        folders += 1u64 + dm.folder_count
+                    }
+                }
+
+                let visible = if hide_empty && files == 0u64 {
+                    false
+                } else if has_include && files == 0u64 {
+                    false
+                } else {
+                    true
+                }
+                metrics[id] = NodeMetrics {
+                    size: size,
+                    allocated: allocated,
+                    optical_size: optical,
+                    file_count: files,
+                    folder_count: folders,
+                    visible: visible,
+                }
+            }
+        }
+
+        if root < metrics.len() {
+            let rm = metrics[root]
+            metrics[root] = NodeMetrics {
+                size: rm.size,
+                allocated: rm.allocated,
+                optical_size: rm.optical_size,
+                file_count: rm.file_count,
+                folder_count: rm.folder_count,
+                visible: true,
+            }
+        }
+    }
+    (move metrics, excluded)
+}
+
+priv fn folder_excluded(node: view FsNode, rules: Vec<FilterRule>) -> bool {
+    for r in rules {
+        if !r.enabled || r.pattern.trim().is_empty() || filter_op_is_include(r.op) { continue }
+        match r.target {
+            .FolderName => { if test_rule(r.op, r.pattern, node.name) { return true } }
+            .FullPath => { if test_rule(r.op, r.pattern, node.path) { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn matches_rules(node: view FsNode, rules: Vec<FilterRule>, has_include: bool) -> bool {
+    let included = !has_include
+    for r in rules {
+        if !r.enabled || r.pattern.trim().is_empty() { continue }
+        let cand = match r.target {
+            .FileName => node.name
+            .FolderName => node.path
+            .FullPath => node.path
+            .Extension => node.extension
+        }
+        let hit = test_rule(r.op, r.pattern, cand)
+        if filter_op_is_include(r.op) {
+            if hit { included = true }
+        } else if hit {
+            return false
+        }
+    }
+    included
+}
+
+priv fn test_rule(op: FilterOp, pat_raw: str, value: str) -> bool {
+    let pat = pat_raw.trim()
+    match op {
+        .WildcardInclude | .WildcardExclude => {
+            wildcard_match(std.text.ascii_lower_str(pat), std.text.ascii_lower_str(value))
+        }
+        .ExactInclude | .ExactExclude => {
+            std.text.ascii_lower_str(value) == std.text.ascii_lower_str(pat)
+        }
+        .RegexInclude | .RegexExclude => {
+            regex_matches_ci(pat, value)
+        }
+    }
+}
+
+pub fn regex_matches_ci(pattern: str, text: str) -> bool {
+    let re_res = try { regex.compile_pcre("(?i)${pattern}")? } catch { regex.Refused { .. } => return false }
+    let bytes = std.bytes.of_str(text)
+    re_res.is_match(bytes.view_of())
+}
+
+/// Iterative O(N*M) wildcard matcher supporting `*` and `?` (ReDoS-safe).
+pub fn wildcard_match(pattern: str, text: str) -> bool {
+    let p_len = pattern.len()
+    let t_len = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_idx: Option<u64> = .None
+    let match_idx: u64 = 0u64
+
+    while ti < t_len {
+        if pi < p_len && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < p_len && pattern.byte(pi) == 42u8 {
+            star_idx = .Some(pi)
+            match_idx = ti
+            pi += 1u64
+        } else if star_idx is .Some(si) {
+            pi = si + 1u64
+            match_idx += 1u64
+            ti = match_idx
+        } else {
+            return false
+        }
+    }
+    while pi < p_len && pattern.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == p_len
+}
+
+pub fn round_up_block(bytes: u64, block: u64) -> u64 {
+    if bytes == 0u64 || block == 0u64 { return 0u64 }
+    let rem = bytes % block
+    if rem == 0u64 { bytes } else { bytes + (block - rem) }
+}
+
+pub fn format_count(n: u64) -> str {
+    let raw = "${n}"
+    let len = raw.len()
+    if len <= 3u64 { return raw }
+    let out = ""
+    for i in 0..len {
+        if i > 0u64 && ((len - i) % 3u64) == 0u64 {
+            out.push(",")
+        }
+        out.push(raw[i..(i + 1u64)])
+    }
+    out
+}
+
+pub fn format_fixed(val: f64, decimals: u64) -> str {
+    let d = if decimals > 3u64 { 3u64 } else { decimals }
+    let v = if val < 0.0 { 0.0 } else { val }
+    let scale: u64 = match d {
+        0u64 => 1u64
+        1u64 => 10u64
+        2u64 => 100u64
+        _ => 1000u64
+    }
+    let scaled = (v * scale.to_f64() + 0.5).to_u64()
+    if d == 0u64 { return "${scaled}" }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let frac_s = "${frac}"
+    let pad = ""
+    while pad.len() + frac_s.len() < d {
+        pad.push("0")
+    }
+    "${whole}.${pad}${frac_s}"
+}
+
+pub fn format_size(bytes: u64, unit: SizeUnit, decimals: u64) -> str {
+    let kb: f64 = 1024.0
+    let mb: f64 = 1048576.0
+    let gb: f64 = 1073741824.0
+    let tb: f64 = 1099511627776.0
+    let b = bytes.to_f64()
+
+    match unit {
+        .B => "${format_count(bytes)} B"
+        .Kb => "${format_fixed(b / kb, decimals)} KB"
+        .Mb => "${format_fixed(b / mb, decimals)} MB"
+        .Gb => "${format_fixed(b / gb, decimals)} GB"
+        .Tb => "${format_fixed(b / tb, decimals)} TB"
+        .Auto => {
+            if b >= tb {
+                "${format_fixed(b / tb, decimals)} TB"
+            } else if b >= gb {
+                "${format_fixed(b / gb, decimals)} GB"
+            } else if b >= mb {
+                "${format_fixed(b / mb, decimals)} MB"
+            } else if b >= kb {
+                "${format_fixed(b / kb, decimals)} KB"
+            } else {
+                "${format_count(bytes)} B"
+            }
+        }
+    }
+}
+
+pub fn format_percent(pct: f64) -> str {
+    let c = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    "${format_fixed(c, 1u64)}%"
+}
+
+pub fn format_date_from_epoch(epoch_secs: i64) -> str {
+    if epoch_secs <= 0 { return "-" }
+    // Civil date conversion (Howard Hinnant's algorithm, pure integer arithmetic)
+    let days = epoch_secs / 86400
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if m <= 2u64 { y + 1 } else { y }
+    let ms = if m < 10u64 { "0${m}" } else { "${m}" }
+    let ds = if d < 10u64 { "0${d}" } else { "${d}" }
+    "${year}-${ms}-${ds}"
+}
+
+pub fn comp_pct(size: u64, alloc: u64) -> f64 {
+    if size > 0u64 && alloc < size {
+        ((size - alloc).to_f64() / size.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+}
+
+pub fn avg_file_size(size: u64, files: u64) -> u64 {
+    if files == 0u64 { 0u64 } else { size / files }
+}
+
+/// Validates a new single directory name against path traversal and Windows reserved names.
+pub fn validate_folder_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." { return false }
+    if trimmed.ends_with(".") || trimmed.ends_with(" ") { return false }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 { return false }
+        if b == 47u8 || b == 92u8 || b == 58u8 || b == 42u8 || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 {
+            return false
+        }
+    }
+    let parts = trimmed.split(".")
+    let stem = if parts.get_view(0u64) is .Some(s) { std.text.ascii_lower_str(s.to_owned()) } else { "" }
+    match stem {
+        "con" | "prn" | "aux" | "nul"
+        | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+        | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9" => false
+        _ => true
+    }
+}

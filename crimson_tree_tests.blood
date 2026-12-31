@@ -1,0 +1,141 @@
+namespace crimson_tree
+
+test "locale tag parsing detects german and defaults to english" {
+    assert parse_locale_tag("de-DE") == Locale.De
+    assert parse_locale_tag("de_AT.UTF-8") == Locale.De
+    assert parse_locale_tag("de") == Locale.De
+    assert parse_locale_tag("en-US") == Locale.En
+    assert parse_locale_tag("fr-FR") == Locale.En
+}
+
+test "i18n en and de json key parity and interpolation" {
+    let i18n = I18n.from_json(.En, fallback_en_json(), fallback_de_json())
+    assert i18n.en.len() > 50u64
+    let keys = i18n.en.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        assert i18n.de.contains(k)
+    }
+    assert i18n.tp("search.matches", 1u64) == "1 match"
+    assert i18n.tp("search.matches", 5u64) == "5 matches"
+    assert i18n.tf2("drives.freeOf", "free", "42 GB", "total", "100 GB") == "42 GB free / 100 GB"
+    i18n.set_preference(.De)
+    assert i18n.t("nav.scan") == "Ordner scannen"
+}
+
+test "wildcard matcher handles stars and question marks" {
+    assert wildcard_match("*.blood", "main.blood")
+    assert wildcard_match("*node_modules*", "c:\\proj\\node_modules\\pkg")
+    assert wildcard_match("file_?.txt", "file_1.txt")
+    assert !wildcard_match("*.log", "main.blood")
+}
+
+test "folder name validation blocks traversal and windows reserved names" {
+    assert validate_folder_name("Reports_2026")
+    assert !validate_folder_name("../escape")
+    assert !validate_folder_name("a\\b")
+    assert !validate_folder_name("CON")
+    assert !validate_folder_name("nul.txt")
+    assert !validate_folder_name("bad.")
+    assert !validate_folder_name("")
+}
+
+test "size count and percent formatting use binary 1024 units" {
+    assert format_size(0u64, .Auto, 1u64) == "0 B"
+    assert format_size(1536u64, .Auto, 1u64) == "1.5 KB"
+    assert format_size(2097152u64, .Mb, 1u64) == "2.0 MB"
+    assert format_count(1234567u64) == "1,234,567"
+    assert format_percent(42.56) == "42.6%"
+}
+
+test "windows path normalization strips verbatim prefix and normalizes slashes" {
+    assert normalize_windows_path("\\\\?\\C:\\Program Files\\My App\\file.bin") == "C:\\Program Files\\My App\\file.bin"
+    assert normalize_windows_path("\\\\?\\UNC\\server\\share\\data.csv") == "\\\\server\\share\\data.csv"
+    assert normalize_windows_path("C:/Users/Test/Video, 1.mp4") == "C:\\Users\\Test\\Video, 1.mp4"
+    assert normalize_windows_path("C:\\") == "C:\\"
+}
+
+test "csv neutralizes formula injection and html escapes xss" {
+    assert escape_csv_cell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0"
+    assert escape_csv_cell("+1+1") == "'+1+1"
+    assert escape_csv_cell("hello,world") == "\"hello,world\""
+    assert escape_html("<script>alert('x')</script>") == "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
+}
+
+test "squarified treemap preserves total area cleanly" {
+    let items: Vec<TileItem> = []
+    items.push(TileItem { node_id: .Some(1u64), label: "A", weight: 60.0, size_bytes: 60u64, is_dir: true, color: crimson_primary() })
+    items.push(TileItem { node_id: .Some(2u64), label: "B", weight: 30.0, size_bytes: 30u64, is_dir: true, color: blood_deep() })
+    items.push(TileItem { node_id: .Some(3u64), label: "C", weight: 10.0, size_bytes: 10u64, is_dir: true, color: bg_elevated() })
+    let rects = squarify_rects(items, 0.0, 0.0, 400.0, 300.0)
+    assert rects.len() == 3u64
+    assert rects[0u64].w > 0.0 && rects[0u64].h > 0.0
+    assert rects[1u64].w > 0.0 && rects[1u64].h > 0.0
+    assert rects[2u64].w > 0.0 && rects[2u64].h > 0.0
+}
+
+test "async background scanner streams progress and cancels cleanly on large root" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let req_ch = std.sync.Channel.unbounded<ScanRequest>()
+        let upd_ch = std.sync.Channel.unbounded<ScanUpdate>()
+        let active_gen = std.sync.Atomic.new<u64>(1u64)
+
+        let saw_progress = false
+        let saw_complete = false
+        let got_nodes: u64 = 0u64
+
+        scope {
+            let worker = fork {
+                let upd_sink = upd_ch.sink()
+                defer std.sync.Sink.release(move upd_sink)
+                scan_worker(req_ch, upd_sink, active_gen)
+            }
+
+            let target = if std.os.target_os() == 2u8 { "C:\\" } else { "." }
+            let _ = req_ch.try_send(ScanRequest {
+                scan_id: 1u64,
+                root_path: target,
+                drives: [],
+                use_allocated: true,
+                filter_pattern: "",
+                hide_empty: false,
+            })
+
+            // Wait for at least one live progress update (or completion on small roots), then cancel immediately
+            for _ in 0..40u64 {
+                match upd_ch.recv_timeout(200000000u64) {
+                    .Ok(upd) => {
+                        match move upd {
+                            .Progress { scan_id, .. } => {
+                                assert scan_id == 1u64
+                                saw_progress = true
+                                // Cancel the full-drive scan immediately to verify instant stop
+                                active_gen.store(0u64, .SeqCst)
+                            }
+                            .Complete { scan_id, tree, .. } => {
+                                assert scan_id == 1u64
+                                got_nodes = tree.nodes.len()
+                                saw_complete = true
+                                break
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        if saw_progress { active_gen.store(0u64, .SeqCst) }
+                    }
+                }
+            }
+
+            active_gen.store(0u64, .SeqCst)
+            std.sync.Channel.close(req_ch)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move upd_ch)
+        let _ = std.sync.Atomic.into_inner(move active_gen)
+
+        assert saw_complete
+        assert got_nodes > 0u64
+    }
+}

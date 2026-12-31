@@ -4,76 +4,52 @@
 
 # CrimsonTree
 
-> Modern, Blood-styled disk space analyzer built in Rust (`eframe` / `egui`) — delivering complete TreeSize Free feature parity plus fast storage analytics, interactive 3D-cushion squarified treemaps, and `i18next` localization.
+> Modern disk space analyzer written in **[Blood](https://blood-lang.org)** with native GPU UI (`pkg/ui` — Direct3D 12 + DirectWrite on Windows, Metal on macOS, Vulkan/wgpu on Linux), squarified storage map, deep storage analytics, and `i18next` localization.
 
 Repository: [github.com/julian-schulte/crimson-tree](https://github.com/julian-schulte/crimson-tree)
 
 ## Highlights
 
-- **Modern Blood Design System**: Clean Obsidian (`#0B090A` / `#110D0F`) and Arterial Crimson (`#C81E3A` / `#F23856`) interface with native OS typography (`Segoe UI` + `Cascadia Mono`), left navigation/drives rail, clickable breadcrumbs, rounded pill progress bars, and crisp custom geometric vector icons.
-- **Clean Simple Mode + One-Click Advanced Mode**:
-  - **Simple Mode (Default)**: Calm, uncluttered workspace with Explorer (Name, Size, Share %, Files + Storage Map), Top 100 Largest Files, File Types, Drive capacity sidebar, and live search.
-  - **Advanced Mode (Toggle in Sidebar or Settings)**: Unlocks all power-user controls — 4 display modes (`Size / Allocated / Files / %`), units & decimals, expand levels, recent scans, multi-rule Pattern Filter, all 18 customizable TreeSize columns, SHA-256 Duplicates, Storage Age, full Treemap options (`Depth 1–6`, `3D Cushion`, `Headers`, `Free Space`), and report exports.
-- **Automatic Administrator Elevation Prompt**: Detects Windows elevation (`TokenElevation`) and tracks `Access Denied` scan errors; when protected folders cannot be read, proactively prompts to restart as Administrator and immediately resumes scanning the exact same location.
-- **Full TreeSize Free Feature Parity**:
-  - Multi-threaded recursive scanner (`rayon`) with optional single-thread mode, live progress streaming, **Stop** (retaining partial data), and **Refresh**.
-  - **Drive Quick-Selector Strip** with live capacity bars + native folder picker + **Recently Scanned** list.
-  - **Value Modes**: Logical Size, Allocated Space (Windows `GetCompressedFileSizeW` + NTFS cluster alignment), File Count, and % of Parent.
-  - **Units & Precision**: Auto, TB, GB, MB, KB, B with 0–3 decimals.
-  - **Customizable Details View**: 18 toggleable, sortable columns (Size, Allocated, Files, Folders, % of Parent, Modified, Accessed, Created, Compression %, Attributes `R H S D A C P T O L E`, File Type, Avg. File Size, Dir Level, Path Length, Optical Media Size, Full Path, Containing Path, Owner).
-  - **Directory Tree**: Virtual `[N Files]` grouping, Back/Forward/Parent history, Expand to Level (1–4 / All / Collapse), bold large items (`>= 15%`), blue NTFS compressed highlighting, and context menu actions.
-  - **Interactive Squarified Treemap**: Dockable Right or Bottom, Detail Level (1–5), 2D flat or 3D cushion shading, Hierarchy headers, Single Files toggle, Labels, Legend, Free Space tile, click-to-select, and double-click zoom.
-  - **Pattern Filter Manager**: Multi-rule Include/Exclude filters on File Name, Folder Name, Full Path, or Extension using Wildcards, Regex, or Exact Match + Hide Empty Folders.
-  - **Exports**: Blood-styled printable HTML report, CSV, JSON, and Markdown.
-- **Modern Improvements Beyond TreeSize Free**:
-  - **Top 100 Largest Files** instant ranking tab.
-  - **File Types / Extensions** breakdown with crimson share bars.
-  - **SHA-256 Duplicate File Finder** (size-bucketed → 64 KB head hash → full SHA-256 verification).
-  - **Storage Age Buckets** (`< 7d`, `7–30d`, `1–6m`, `6–12m`, `> 1y Stale`).
-  - **Safe Recycle Bin Deletion** via OS trash with explicit confirmation modal.
-
-## Localization (`i18next`)
-
-All UI strings are externalized in standard `i18next` v4 JSON resources with short, concise English source strings (`en` fallback) and German (`de`) translations, supporting `{{variable}}` interpolation and `_one` / `_other` pluralization:
-
-- `i18next.config.json` — standard `i18next` schema manifest
-- `locales/en/translation.json` — English source strings
-- `locales/de/translation.json` — German translations
-
-CrimsonTree **automatically detects your system language** on startup (Windows NLS / POSIX locale) and lets you switch between `Auto (System)`, `English`, and `Deutsch` anytime inside **Settings**.
+- **100% Native Blood (`v0.0.28`)**: Built with Blood's first-party `ui`, `ui.app`, `image`, `regex`, and `csv` packages — memory-safe without a garbage collector, compiled straight to native code.
+- **Editorial Blood Aesthetic (`blood-lang.org` inspired)**: Pure ink-black canvas (`#0A0A0A`), warm graphite 1px hairlines (`#23211E`), Red Ink Stamp badges (`#DC1F3A` + `#090909` ink), and restrained 3-color hierarchy where red immediately calls out real storage hogs.
+- **Simple Mode + One-Click Advanced Mode**:
+  - **Simple Mode (Default)**: Calm workspace with Explorer (`Allocated`, `Share %`, `Files` + Storage Map), Top 100 Largest Files, File Types, Drive capacity sidebar, interactive breadcrumbs, and live search (`Ctrl+F`).
+  - **Advanced Mode (Sidebar Switch or `Ctrl+Shift+A`)**: Unlocks Display Modes (`Allocated / Size / Files / %`), Units (`Auto / TB / GB / MB / KB / B`), Expand Levels (`L1–L3 / All / Collapse`), Pattern Filter drawer, SHA-256 Duplicates (`std.crypto.Sha256`), Storage Age buckets, full Treemap options, and HTML/CSV/JSON/Markdown exports.
+- **Real Allocated Disk Space Default**: Measures real on-disk cluster-aligned space (`Allocated` / `Belegt`) matching TreeSize Free, with optional switch to logical size in Advanced Mode.
+- **Automatic OS Language Detection (`i18next`)**: Detects Windows/POSIX system language automatically on startup (`Auto (Deutsch)` / `Auto (English)`), backed by standard `i18next` JSON resources (`locales/en/translation.json`, `locales/de/translation.json`).
+- **Proactive Administrator Elevation Prompt**: Tracks `Access Denied` scan errors and prompts non-elevated Windows users with a banner and dialog to restart as Administrator on the exact same path.
 
 ## Build & Run
 
 ### Prerequisites
-- Rust 1.78+ (`cargo`)
+- [Blood](https://github.com/anomalyco/blood) `0.0.28+` (`blood --version`)
 
 ### Commands
 
 ```bash
-# Development build & run
-cargo run
-
-# Scan a specific folder directly on startup
-cargo run -- "C:\Projects"
-
-# Optimized release binary
-cargo build --release
+# Type-check & lint
+blood check
+blood lint
 
 # Run unit & security tests
-cargo test
+blood test
 
-# Non-interactive window capture (draws ~120 frames without stealing focus)
-cargo run -- --screenshot shots/preview.png
+# Build native executable
+blood build crimson_tree.main -o crimson-tree.exe
+
+# Run
+./crimson-tree.exe
+
+# Non-interactive headless GPU screenshot
+./crimson-tree.exe --screenshot shots/now.png
 ```
 
 ## Security & Privacy
 
-- **Zero Telemetry / 100% Local**: No network calls, no analytics, no hardcoded credentials or API keys.
-- **Safe File Operations**: Deletions always go to the OS Recycle Bin (`trash`) behind an explicit confirmation modal; new folder names reject path traversal (`..`, `/`, `\`) and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
-- **Symlink / Junction Protection**: Reparse points and symlinks are skipped during recursion to prevent infinite loops and cross-mount traversal.
-- **Safe Exports**: CSV cells neutralize spreadsheet formula injection (CWE-1236); HTML reports enforce strict entity escaping (CWE-79) and an inline Content-Security-Policy header (`default-src 'none'`).
-- **ReDoS-Safe Regex**: Uses Rust's linear-time `regex` engine with a 1 MB compiled size cap.
-- **Repo Hygiene**: `.gitignore` excludes `target/`, binaries, screenshots, logs, user scan reports, and secret/key/token files (`.env*`, `*.pem`, `*.key`, `*.p12`, `*credentials*`, etc.).
+- **Zero Telemetry / 100% Local**: No network calls, no analytics, no hardcoded keys or tokens.
+- **Safe File Operations**: Deletions always go to the OS Recycle Bin behind a confirmation modal; folder creation rejects path traversal (`..`, `/`, `\`) and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.); Explorer reveal normalizes Windows paths without quoting bugs.
+- **Safe Exports**: CSV cells neutralize spreadsheet formula injection (CWE-1236); HTML reports enforce strict entity escaping (CWE-79) and an inline Content-Security-Policy (`default-src 'none'`).
+- **Repo Hygiene**: `.gitignore` excludes binaries, build artifacts, screenshots, logs, user scan reports, and secret/key/token files.
 
 ## License
 

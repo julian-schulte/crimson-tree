@@ -1,114 +1,34 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-mod analytics;
-mod app;
-mod export;
-mod i18n;
-mod model;
-mod scanner;
-mod theme;
-mod treemap;
-
-use app::CrimsonTreeApp;
+use std::env;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::{Command, ExitCode};
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
-
-fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
-    let (width, height) = img.dimensions();
-    Some(egui::IconData {
-        rgba: img.into_raw(),
-        width,
-        height,
-    })
-}
-
-struct CliArgs {
-    screenshot: Option<PathBuf>,
-    initial_path: PathBuf,
-}
-
-fn parse_args() -> CliArgs {
-    let mut args = std::env::args().skip(1);
-    let mut screenshot: Option<PathBuf> = None;
-    let mut initial_path: Option<PathBuf> = None;
-
-    while let Some(arg) = args.next() {
-        if arg == "--screenshot" {
-            if let Some(p) = args.next() {
-                screenshot = Some(PathBuf::from(p));
-            }
-        } else if let Some(p) = arg.strip_prefix("--screenshot=") {
-            screenshot = Some(PathBuf::from(p));
-        } else if !arg.starts_with('-') && initial_path.is_none() {
-            let candidate = PathBuf::from(&arg);
-            if candidate.exists() {
-                initial_path = Some(candidate);
+fn resolve_blood_binary() -> PathBuf {
+    let manifest_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crimson-tree.exe");
+    if manifest_bin.is_file() {
+        return manifest_bin;
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("crimson-tree.exe");
+            if sibling.is_file() && sibling != exe {
+                return sibling;
             }
         }
     }
-
-    let initial_path = initial_path.unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-    });
-
-    CliArgs {
-        screenshot,
-        initial_path,
-    }
+    PathBuf::from("crimson-tree.exe")
 }
 
-fn main() -> eframe::Result<()> {
-    let cli = parse_args();
-    let is_screenshot = cli.screenshot.is_some();
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CrimsonTree — Disk Space Analyzer")
-        .with_inner_size([1360.0, 840.0])
-        .with_min_inner_size([920.0, 600.0]);
-
-    if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
-
-    if is_screenshot {
-        viewport = viewport.with_active(false);
-        #[cfg(target_os = "windows")]
-        {
-            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+fn main() -> ExitCode {
+    let blood_bin = resolve_blood_binary();
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match Command::new(&blood_bin).args(args).status() {
+        Ok(st) => match st.code() {
+            Some(code) => ExitCode::from((code & 0xFF) as u8),
+            None => ExitCode::FAILURE,
+        },
+        Err(err) => {
+            eprintln!("Failed to launch Blood binary {}: {err}", blood_bin.display());
+            ExitCode::FAILURE
         }
     }
-
-    #[cfg(target_os = "macos")]
-    let mut native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    #[cfg(not(target_os = "macos"))]
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    #[cfg(target_os = "macos")]
-    if is_screenshot {
-        native_options.event_loop_builder = Some(Box::new(|builder| {
-            use winit::platform::macos::EventLoopBuilderExtMacOS;
-            builder.with_activate_ignoring_other_apps(false);
-        }));
-    }
-
-    let initial_path = cli.initial_path;
-    let screenshot_path = cli.screenshot;
-
-    eframe::run_native(
-        "CrimsonTree",
-        native_options,
-        Box::new(move |cc| {
-            theme::install_modern_fonts(&cc.egui_ctx);
-            Ok(Box::new(CrimsonTreeApp::new(initial_path, screenshot_path)))
-        }),
-    )
 }

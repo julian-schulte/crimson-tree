@@ -175,7 +175,12 @@
     "restartNow": "Als Admin neu starten",
     "continueLimited": "Trotzdem fortfahren",
     "viewErrors": "Fehler anzeigen",
-    "dontAskSession": "In dieser Sitzung nicht erneut fragen"
+    "dontAskSession": "In dieser Sitzung nicht erneut fragen",
+    "preScanTitle": "Als Administrator scannen?",
+    "preScanBody": "CrimsonTree läuft derzeit ohne Administratorrechte. Geschützte Systemordner in {{path}} könnten übersprungen werden. Jetzt als Administrator neu starten?",
+    "alwaysAdmin": "Immer als Admin starten",
+    "alwaysAdminHint": "CrimsonTree beim Start automatisch mit Administratorrechten öffnen.",
+    "scanWithoutAdmin": "Ohne Admin scannen"
   },
   "context": {
     "openExplorer": "Im Explorer öffnen",

@@ -1,0 +1,256 @@
+namespace crimson_tree
+
+pub const WIN_W: f32 = 1360.0
+pub const WIN_H: f32 = 840.0
+
+extern service WinIcon {
+    fn set_window_icon(path: [u8]) -> i32 = "ct_set_window_icon"
+}
+
+struct CliArgs {
+    screenshot: Option<str>
+    screenshot_roots: Option<str>
+    initial_path: str
+}
+
+priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    let screenshot: Option<str> = .None
+    let screenshot_roots: Option<str> = .None
+    let initial: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--screenshot" && i + 1u64 < args.len() {
+            screenshot = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        } else if a.starts_with("--screenshot=") {
+            screenshot = .Some(a[13u64..a.len()].clone())
+        } else if a == "--screenshot-roots" && i + 1u64 < args.len() {
+            screenshot_roots = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        } else if !a.starts_with("-") && initial is .None {
+            let exists = try { std.sys.Fs.exists(a)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                initial = .Some(a.clone())
+            }
+        }
+        i += 1u64
+    }
+    let init_path = initial ?? current_dir_str()
+    CliArgs {
+        screenshot: move screenshot,
+        screenshot_roots: move screenshot_roots,
+        initial_path: move init_path,
+    }
+}
+
+priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    // Unified Windows 11 typography: Segoe UI Variable for display + body, tabular mono only for numbers
+    let ok_disp = sh.font(FACE_DISPLAY, "Segoe UI Variable Display", 3u8)
+    if !ok_disp { let _ = sh.font(FACE_DISPLAY, "Segoe UI", 3u8) }
+    let ok_mono = sh.font(FACE_UI_MONO, "Cascadia Mono", 0u8)
+    if !ok_mono { let _ = sh.font(FACE_UI_MONO, "Consolas", 0u8) }
+}
+
+priv fn apply_window_icon(base_dir: str) needs { std.sys.Fs, WinIcon } {
+    let cand1 = normalize_windows_path("${base_dir}\\assets\\icon.ico")
+    let ok1 = try { std.sys.Fs.exists(cand1)? } catch { std.sys.IoError { .. } => false }
+    if ok1 {
+        let b = std.bytes.of_str(cand1)
+        let _ = WinIcon.set_window_icon(b.view_of())
+        return
+    }
+    let cand2 = normalize_windows_path("assets\\icon.ico")
+    let ok2 = try { std.sys.Fs.exists(cand2)? } catch { std.sys.IoError { .. } => false }
+    if ok2 {
+        let b = std.bytes.of_str(cand2)
+        let _ = WinIcon.set_window_icon(b.view_of())
+    }
+}
+
+priv fn load_logo_image(mut sh: ui.Window, base_dir: str) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+    let png_bytes = std.sys.Fs.read("${base_dir}/assets/icon.png")
+        ?? std.sys.Fs.read("assets/icon.png")
+        ?? []
+    if !png_bytes.is_empty() {
+        let decoded = try { image.decode(png_bytes.view_of(), image.Caps {})? } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                image.Image { w: 0u32, h: 0u32, pixels: [] }
+            }
+        }
+        if decoded.w > 0u32 && decoded.h > 0u32 && !decoded.pixels.is_empty() {
+            return sh.upload_image(decoded.pixels.view_of(), decoded.w.to_u64(), decoded.h.to_u64())
+        }
+    }
+    let fb = render_fallback_logo_rgba(64u64)
+    sh.upload_image(fb.view_of(), 64u64, 64u64)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, WinIcon } {
+        let cli = parse_cli()
+        let exe_path = self_exe_path()
+        let base_dir = parent_dir_path(exe_path) ?? current_dir_str()
+        let is_shot = (cli.screenshot is .Some(_)) || (cli.screenshot_roots is .Some(_))
+
+        // If user enabled "Always run as Administrator", elevate automatically on interactive launch
+        if !is_shot && load_always_admin() && !is_running_as_admin() {
+            if relaunch_as_admin(exe_path, cli.initial_path) {
+                return 0u8
+            }
+        }
+
+        let mode = if is_shot {
+            ui.SurfaceMode.Headless { scale: .Scale1x }
+        } else {
+            ui.SurfaceMode.Standard { min_w_pt: 960.0, min_h_pt: 620.0 }
+        }
+
+        let sh = ui.Window.open(WIN_W, WIN_H, "CrimsonTree — Disk Space Analyzer", .Dark, mode)
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+
+        if !is_shot {
+            apply_window_icon(base_dir)
+        }
+        register_fonts(mut sh)
+        let logo_img = load_logo_image(mut sh, base_dir)
+        let app = AppState.init(cli.initial_path, exe_path, logo_img, is_shot)
+
+        let scene = ui.Scene.open<Msg>(16384u64, WIN_W, WIN_H)
+        let text = ui.OutlineText { advance: 9.4 }
+
+        if cli.screenshot_roots is .Some(shot_path) {
+            if parent_dir_path(shot_path) is .Some(pdir) {
+                let _mk = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            // Preview live Crimson Roots scanning state for visual verification
+            app.scanning = true
+            app.scan_prog_allocated = 164200000000u64
+            app.scan_prog_files = 148320u64
+            app.scan_prog_folders = 19420u64
+            app.scan_prog_elapsed_ms = 4280u64
+            app.scan_anim_ms = 4280u64
+            app.scan_prog_path = "C:\\Windows\\System32\\DriverStore\\FileRepository"
+            app.scan_preview = [
+                PreviewFolder { name: "Users", path: "C:\\Users", allocated: 84200000000u64, files: 68410u64, folders: 7810u64 },
+                PreviewFolder { name: "Windows", path: "C:\\Windows", allocated: 38900000000u64, files: 52140u64, folders: 8420u64 },
+                PreviewFolder { name: "Program Files", path: "C:\\Program Files", allocated: 28600000000u64, files: 19400u64, folders: 2210u64 },
+                PreviewFolder { name: "ProgramData", path: "C:\\ProgramData", allocated: 12500000000u64, files: 8370u64, folders: 980u64 },
+            ]
+            for _ in 0..4u64 {
+                scene.invalidate()
+                let kind = scene.step_with(app, mut sh, text, draw_app)
+                let _ = sh.present_offscreen(mut scene, kind, false)
+            }
+            let ok = sh.screenshot(shot_path)
+            return if ok { 0u8 } else { 3u8 }
+        }
+
+        if cli.screenshot is .Some(shot_path) {
+            if parent_dir_path(shot_path) is .Some(pdir) {
+                let _mk = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            for _ in 0..4u64 {
+                let kind = scene.step_with(app, mut sh, text, draw_app)
+                let _ = sh.present_offscreen(mut scene, kind, false)
+            }
+            let ok = sh.screenshot(shot_path)
+            return if ok { 0u8 } else { 3u8 }
+        }
+
+        // Background scanner worker + lock-free channels so large drives (C:\) never freeze Windows
+        let req_ch = std.sync.Channel.unbounded<ScanRequest>()
+        let upd_ch = std.sync.Channel.unbounded<ScanUpdate>()
+        let active_gen = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let worker = fork {
+                let upd_sink = upd_ch.sink()
+                defer std.sync.Sink.release(move upd_sink)
+                scan_worker(req_ch, upd_sink, active_gen)
+            }
+
+            // Present initial frame immediately (window responds in < 100 ms)
+            let init_kind = scene.step_with(app, mut sh, text, draw_app)
+            if !(init_kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, init_kind, scene.wants_frame())
+            }
+
+            let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+                32u64,
+                ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+            )
+            let open = true
+            let frame_timer = std.time.Timer.start()
+            while open {
+                // 1. Dispatch any pending scan request or cancellation immediately
+                if app.cancel_requested {
+                    app.cancel_requested = false
+                    active_gen.store(0u64, .SeqCst)
+                }
+                let pending = std.mem.replace(mut app.pending_scan_path, .None)
+                if pending is .Some(req_path) {
+                    active_gen.store(app.scan_id, .SeqCst)
+                    let _ = req_ch.try_send(ScanRequest {
+                        scan_id: app.scan_id,
+                        root_path: move req_path,
+                        drives: app.drives.clone(),
+                        use_allocated: app.display_mode is .Allocated,
+                        filter_pattern: app.filter_pattern.clone(),
+                        hide_empty: app.hide_empty,
+                    })
+                    scene.invalidate()
+                }
+
+                // 2. Drain non-blocking background scan progress & completion updates
+                let got_update = false
+                loop {
+                    match upd_ch.try_recv() {
+                        .Ok(upd) => {
+                            if app.apply_scan_update(move upd) {
+                                got_update = true
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+
+                // 3. Poll window & user input events (16 ms tick keeps UI 60 FPS during full-drive scans)
+                open = {
+                    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                    sh.poll_inputs_with(16u64, mut into, mut scene, mut app, text, draw_app, |mut a, move m, move c| {
+                        handle_msg(mut a, move m, move c)
+                    })
+                }
+
+                // 4. Advance real-time Crimson Roots animation & force redraw while scanning or on updates
+                if open {
+                    if app.scanning {
+                        app.scan_anim_ms = frame_timer.elapsed_ms()
+                        scene.invalidate()
+                    } else if got_update {
+                        scene.invalidate()
+                    }
+                    let kind = scene.step_with(app, mut sh, text, draw_app)
+                    if !(kind is ui.engine.FrameKind.Idle) {
+                        let _ = sh.present(mut scene, kind, app.scanning || scene.wants_frame())
+                    }
+                }
+            }
+
+            // Cleanly cancel any in-flight scan and join the background worker before exit
+            active_gen.store(0u64, .SeqCst)
+            std.sync.Channel.close(req_ch)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move upd_ch)
+        let _ = std.sync.Atomic.into_inner(move active_gen)
+        0u8
+    }
+}

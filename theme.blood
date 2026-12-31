@@ -1,0 +1,174 @@
+namespace crimson_tree
+
+// blood-lang.org Editorial Ink & Arterial Crimson Design System
+// 3-Color Discipline: Pure Ink-Black Ground + Warm Paper-Ink Neutrals + Blood Red (#DC1F3A)
+
+pub const FACE_DISPLAY: u8 = ui.FACE_USER
+pub const FACE_UI_MONO: u8 = 8u8
+
+pub fn bg_void() -> ui.Color { ui.Color.srgb(10u8, 10u8, 10u8, 1.0) }
+pub fn bg_sidebar() -> ui.Color { ui.Color.srgb(13u8, 13u8, 13u8, 1.0) }
+pub fn bg_panel() -> ui.Color { ui.Color.srgb(15u8, 15u8, 15u8, 1.0) }
+pub fn bg_elevated() -> ui.Color { ui.Color.srgb(20u8, 20u8, 20u8, 1.0) }
+pub fn bg_input() -> ui.Color { ui.Color.srgb(14u8, 14u8, 14u8, 1.0) }
+pub fn bg_hover() -> ui.Color { ui.Color.srgb(28u8, 26u8, 25u8, 1.0) }
+pub fn bg_selected() -> ui.Color { ui.Color.srgb(34u8, 18u8, 21u8, 1.0) }
+pub fn bg_row_alt() -> ui.Color { ui.Color.srgb(18u8, 18u8, 18u8, 1.0) }
+
+pub fn border_subtle() -> ui.Color { ui.Color.srgb(35u8, 33u8, 30u8, 1.0) }
+pub fn border_strong() -> ui.Color { ui.Color.srgb(56u8, 53u8, 49u8, 1.0) }
+pub fn border_accent() -> ui.Color { ui.Color.srgb(220u8, 31u8, 58u8, 1.0) }
+
+pub fn crimson_primary() -> ui.Color { ui.Color.srgb(220u8, 31u8, 58u8, 1.0) }
+pub fn scarlet_bright() -> ui.Color { ui.Color.srgb(244u8, 71u8, 95u8, 1.0) }
+pub fn blood_deep() -> ui.Color { ui.Color.srgb(104u8, 17u8, 31u8, 1.0) }
+pub fn blood_tint() -> ui.Color { ui.Color.srgb(30u8, 14u8, 17u8, 1.0) }
+pub fn blood_muted_bar() -> ui.Color { ui.Color.srgb(138u8, 34u8, 48u8, 1.0) }
+pub fn ink_on_red() -> ui.Color { ui.Color.srgb(9u8, 9u8, 9u8, 1.0) }
+
+pub fn text_primary() -> ui.Color { ui.Color.srgb(242u8, 242u8, 242u8, 1.0) }
+pub fn text_body() -> ui.Color { ui.Color.srgb(227u8, 225u8, 221u8, 1.0) }
+pub fn text_secondary() -> ui.Color { ui.Color.srgb(162u8, 162u8, 162u8, 1.0) }
+pub fn text_muted() -> ui.Color { ui.Color.srgb(120u8, 118u8, 115u8, 1.0) }
+
+pub fn amber_warn() -> ui.Color { ui.Color.srgb(240u8, 168u8, 66u8, 1.0) }
+pub fn ice_compressed() -> ui.Color { ui.Color.srgb(120u8, 188u8, 255u8, 1.0) }
+pub fn bar_track() -> ui.Color { ui.Color.srgb(28u8, 27u8, 26u8, 1.0) }
+
+pub fn font_regular(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_REGULAR, explicit_face: true }
+}
+
+pub fn font_semibold(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_bold(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_BOLD, explicit_face: true }
+}
+
+pub fn font_display(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: FACE_DISPLAY, explicit_face: true }
+}
+
+pub fn font_ui_label(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_mono(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_TABULAR_MONO, explicit_face: true, tabular_digits: true }
+}
+
+pub fn font_mono_right(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_TABULAR_MONO, align: .Right, explicit_face: true, tabular_digits: true }
+}
+
+/// Editorial Blood & Carbon spectrum for file categories and treemap tiles.
+pub fn category_color(ext: str, depth: u32) -> ui.Color {
+    let (r, g, b): (i32, i32, i32) = match ext {
+        "exe" | "dll" | "sys" | "msi" | "ocx" => (198, 29, 54)
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "mp3" | "wav" | "flac" => (142, 34, 72)
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "iso" | "zst" | "img" | "pak" => (148, 86, 36)
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "psd" | "bmp" => (164, 58, 46)
+        "blood" | "rs" | "py" | "js" | "ts" | "tsx" | "c" | "cpp" | "h" | "cs" | "go" | "java" => (74, 86, 118)
+        "pdb" | "rlib" | "rmeta" | "o" | "obj" | "lib" | "d" | "nvph" | "res" => (122, 26, 44)
+        "pdf" | "doc" | "docx" | "md" | "txt" | "json" | "toml" | "yaml" | "xml" | "html" | "csv" => (84, 82, 78)
+        _ => (56, 54, 52)
+    }
+    shade_rgb(r, g, b, depth)
+}
+
+/// Restraint-first folder tile palette: top hogs carry arterial red, smaller folders step into matte carbon.
+pub fn folder_tile_color(depth: u32, index: u64) -> ui.Color {
+    let slot = index % 6u64
+    let (r, g, b): (i32, i32, i32) = match slot {
+        0u64 => (156, 22, 42)
+        1u64 => (98, 22, 34)
+        2u64 => (58, 30, 36)
+        3u64 => (46, 44, 42)
+        4u64 => (72, 26, 36)
+        _ => (38, 37, 36)
+    }
+    shade_rgb(r, g, b, depth)
+}
+
+priv fn shade_rgb(r: i32, g: i32, b: i32, depth: u32) -> ui.Color {
+    let d: i32 = if depth > 4u32 { 4 } else { depth.to_i32() }
+    let shift = d * 6
+    let rr = clamp_u8(r - shift, 24, 220)
+    let gg = clamp_u8(g - (shift / 2), 16, 150)
+    let bb = clamp_u8(b - (shift / 2), 18, 156)
+    ui.Color.srgb(rr, gg, bb, 1.0)
+}
+
+priv fn clamp_u8(v: i32, lo: i32, hi: i32) -> u8 {
+    let c = if v < lo { lo } else if v > hi { hi } else { v }
+    c.to_u8()
+}
+
+/// Truncates a string cleanly with an ellipsis to fit `max_chars` characters.
+pub fn truncate_ellipsis(s: str, max_chars: u64) -> str {
+    if max_chars <= 1u64 { return "" }
+    let count: u64 = 0u64
+    let cut_byte: u64 = s.len()
+    let target = max_chars - 1u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        if count == target { cut_byte = pos }
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0u64 { break }
+        pos += dec.len
+        count += 1u64
+    }
+    if count <= max_chars { return s.clone() }
+    let out = s[0u64..cut_byte].clone()
+    out.push("…")
+    out
+}
+
+/// Pure-Blood fallback RGBA8 renderer for the CrimsonTree Blood Drop Tree emblem (64x64).
+pub fn render_fallback_logo_rgba(side: u64) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(side * side * 4u64)
+    let sf = side.to_f32()
+    for y in 0..side {
+        let ny = (y.to_f32() + 0.5) / sf
+        for x in 0..side {
+            let nx = (x.to_f32() + 0.5) / sf
+            // Rounded square badge
+            let dx = if nx < 0.5 { 0.5 - nx } else { nx - 0.5 }
+            let dy = if ny < 0.5 { 0.5 - ny } else { ny - 0.5 }
+            let inside_badge = dx <= 0.46 && dy <= 0.46
+            if !inside_badge {
+                px.push(0u8); px.push(0u8); px.push(0u8); px.push(0u8)
+                continue
+            }
+            let on_border = dx >= 0.44 || dy >= 0.44
+            // Teardrop silhouette
+            let cx = nx - 0.5
+            let cy = ny - 0.61
+            let dist_bulb = cx * cx + cy * cy
+            let in_bulb = dist_bulb <= 0.064
+            let in_cone = ny >= 0.14 && ny <= 0.61 && (cx < 0.0 && -cx <= (ny - 0.14) * 0.54 || cx >= 0.0 && cx <= (ny - 0.14) * 0.54)
+            let in_drop = in_bulb || in_cone
+            // Carved negative-space tree inside drop
+            let abs_cx = if cx < 0.0 { -cx } else { cx }
+            let in_trunk = abs_cx <= 0.026 && ny >= 0.38 && ny <= 0.88
+            let d_low = (ny - (0.69 - abs_cx * 0.92))
+            let abs_dl = if d_low < 0.0 { -d_low } else { d_low }
+            let in_low = abs_cx <= 0.14 && ny >= 0.54 && ny <= 0.72 && abs_dl <= 0.022
+            let d_hi = (ny - (0.54 - abs_cx * 0.92))
+            let abs_dh = if d_hi < 0.0 { -d_hi } else { d_hi }
+            let in_hi = abs_cx <= 0.10 && ny >= 0.42 && ny <= 0.57 && abs_dh <= 0.019
+            let in_tree = in_drop && (in_trunk || in_low || in_hi)
+
+            if on_border {
+                px.push(48u8); px.push(45u8); px.push(42u8); px.push(255u8)
+            } else if in_drop && !in_tree {
+                px.push(220u8); px.push(31u8); px.push(58u8); px.push(255u8)
+            } else {
+                px.push(12u8); px.push(12u8); px.push(12u8); px.push(255u8)
+            }
+        }
+    }
+    px
+}

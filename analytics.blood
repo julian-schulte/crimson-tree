@@ -1,0 +1,322 @@
+namespace crimson_tree
+
+pub const TOP_FILES_LIMIT: u64 = 100u64
+pub const HEAD_HASH_BYTES: u64 = 65536u64
+
+pub struct TopFileEntry {
+    pub node_id: u64
+    pub name: str
+    pub path: str
+    pub size: u64
+    pub allocated: u64
+    pub modified_sec: i64
+    pub extension: str
+}
+
+pub struct FileTypeStat {
+    pub extension: str
+    pub total_size: u64
+    pub allocated: u64
+    pub file_count: u64
+    pub share_pct: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum AgeBucketKind {
+    Week,
+    Month,
+    Quarter,
+    Year,
+    Stale,
+}
+
+pub fn age_bucket_i18n_key(kind: AgeBucketKind) -> str {
+    match kind {
+        .Week => "analytics.ageWeek"
+        .Month => "analytics.ageMonth"
+        .Quarter => "analytics.ageQuarter"
+        .Year => "analytics.ageYear"
+        .Stale => "analytics.ageStale"
+    }
+}
+
+@derive(Copy)
+pub struct AgeBucket {
+    pub kind: AgeBucketKind
+    pub total_size: u64
+    pub file_count: u64
+    pub share_pct: f64
+}
+
+pub struct TreeAnalytics {
+    pub top_files: Vec<TopFileEntry>
+    pub file_types: Vec<FileTypeStat>
+    pub age_buckets: Vec<AgeBucket>
+}
+
+pub fn TreeAnalytics.empty() -> TreeAnalytics {
+    TreeAnalytics {
+        top_files: [],
+        file_types: [],
+        age_buckets: [],
+    }
+}
+
+pub struct DuplicateGroup {
+    pub sha256_short: str
+    pub file_size: u64
+    pub paths: Vec<str>
+}
+
+pub fn DuplicateGroup.wasted_bytes(g: DuplicateGroup) -> u64 {
+    if g.paths.len() <= 1u64 { return 0u64 }
+    g.file_size * (g.paths.len() - 1u64)
+}
+
+pub struct DuplicateReport {
+    pub groups: Vec<DuplicateGroup>
+    pub total_wasted: u64
+}
+
+pub fn compute_analytics(
+    tree: ScanTree,
+    metrics: Vec<NodeMetrics>,
+    use_allocated: bool,
+    now_sec: i64,
+) -> TreeAnalytics {
+    // Bounded Top-100 buffer avoids cloning/sorting hundreds of thousands of files on full-drive scans
+    let top_ids: Vec<u64> = []
+    let top_vals: Vec<u64> = []
+    let min_top_val: u64 = 0u64
+
+    let ext_sizes: Map<str, u64> = Map.new<str, u64>()
+    let ext_allocs: Map<str, u64> = Map.new<str, u64>()
+    let ext_counts: Map<str, u64> = Map.new<str, u64>()
+    let total_val: u64 = 0u64
+
+    let age_sizes: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let age_counts: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if node.is_dir { continue }
+        if i < metrics.len() && !metrics[i].visible { continue }
+
+        let val = if use_allocated { node.allocated } else { node.size }
+        total_val += val
+
+        let key = if node.extension.is_empty() { "" } else { ".${node.extension}" }
+        let prev_sz = ext_sizes.lookup(key) ?? 0u64
+        let prev_al = ext_allocs.lookup(key) ?? 0u64
+        let prev_cnt = ext_counts.lookup(key) ?? 0u64
+        ext_sizes.insert(key.clone(), prev_sz + val)
+        ext_allocs.insert(key.clone(), prev_al + node.allocated)
+        ext_counts.insert(key.clone(), prev_cnt + 1u64)
+
+        let diff = if now_sec > node.modified_sec { now_sec - node.modified_sec } else { 0 }
+        let age_days = diff / 86400
+        let bi: u64 = if age_days < 7 {
+            0u64
+        } else if age_days < 30 {
+            1u64
+        } else if age_days < 180 {
+            2u64
+        } else if age_days < 365 {
+            3u64
+        } else {
+            4u64
+        }
+        age_sizes[bi] += val
+        age_counts[bi] += 1u64
+
+        if top_ids.len() < TOP_FILES_LIMIT || val > min_top_val {
+            // Insert into sorted descending top_ids/top_vals (max 100 elements)
+            top_ids.push(i)
+            top_vals.push(val)
+            let j = top_ids.len() - 1u64
+            while j > 0u64 && top_vals[j - 1u64] < val {
+                top_ids[j] = top_ids[j - 1u64]
+                top_vals[j] = top_vals[j - 1u64]
+                j -= 1u64
+            }
+            top_ids[j] = i
+            top_vals[j] = val
+            if top_ids.len() > TOP_FILES_LIMIT {
+                let _ = top_ids.pop() ?? 0u64
+                let _ = top_vals.pop() ?? 0u64
+            }
+            if top_vals.len() >= TOP_FILES_LIMIT {
+                min_top_val = top_vals[TOP_FILES_LIMIT - 1u64]
+            }
+        }
+    }
+
+    let trimmed_top: Vec<TopFileEntry> = []
+    for k in 0..top_ids.len() {
+        let nid = top_ids[k]
+        let node = tree.nodes[nid]
+        trimmed_top.push(TopFileEntry {
+            node_id: nid,
+            name: node.name.clone(),
+            path: node.path.clone(),
+            size: node.size,
+            allocated: node.allocated,
+            modified_sec: node.modified_sec,
+            extension: node.extension.clone(),
+        })
+    }
+
+    let file_types: Vec<FileTypeStat> = []
+    let keys = ext_sizes.keys_view()
+    for i in 0..keys.len {
+        let ext = keys[i]
+        let sz = ext_sizes.lookup(ext) ?? 0u64
+        let al = ext_allocs.lookup(ext) ?? 0u64
+        let cnt = ext_counts.lookup(ext) ?? 0u64
+        let pct = if total_val > 0u64 { (sz.to_f64() / total_val.to_f64()) * 100.0 } else { 0.0 }
+        file_types.push(FileTypeStat {
+            extension: ext.clone(),
+            total_size: sz,
+            allocated: al,
+            file_count: cnt,
+            share_pct: pct,
+        })
+    }
+    sort_file_types(mut file_types)
+
+    let kinds: [AgeBucketKind; 5] = [.Week, .Month, .Quarter, .Year, .Stale]
+    let age_buckets: Vec<AgeBucket> = []
+    for i in 0..5u64 {
+        let sz = age_sizes[i]
+        let pct = if total_val > 0u64 { (sz.to_f64() / total_val.to_f64()) * 100.0 } else { 0.0 }
+        age_buckets.push(AgeBucket {
+            kind: kinds[i],
+            total_size: sz,
+            file_count: age_counts[i],
+            share_pct: pct,
+        })
+    }
+
+    TreeAnalytics {
+        top_files: move trimmed_top,
+        file_types: move file_types,
+        age_buckets: move age_buckets,
+    }
+}
+
+priv fn sort_file_types(mut stats: Vec<FileTypeStat>) {
+    let n = stats.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let cur_val = stats[i].total_size
+            let j = i
+            while j >= gap && stats[j - gap].total_size < cur_val {
+                let tmp = FileTypeStat {
+                    extension: stats[j].extension.clone(),
+                    total_size: stats[j].total_size,
+                    allocated: stats[j].allocated,
+                    file_count: stats[j].file_count,
+                    share_pct: stats[j].share_pct,
+                }
+                stats[j] = FileTypeStat {
+                    extension: stats[j - gap].extension.clone(),
+                    total_size: stats[j - gap].total_size,
+                    allocated: stats[j - gap].allocated,
+                    file_count: stats[j - gap].file_count,
+                    share_pct: stats[j - gap].share_pct,
+                }
+                stats[j - gap] = move tmp
+                j -= gap
+            }
+        }
+        gap /= 2u64
+    }
+}
+
+/// Pure-Blood SHA-256 duplicate finder (size-bucketed -> 64 KB head hash -> full SHA-256 verification).
+pub fn find_duplicates(tree: ScanTree, metrics: Vec<NodeMetrics>) -> DuplicateReport needs { std.sys.Fs } {
+    let buckets: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if node.is_dir || node.size == 0u64 { continue }
+        if i < metrics.len() && !metrics[i].visible { continue }
+        let list = buckets.remove(node.size) ?? []
+        list.push(node.path.clone())
+        buckets.insert(node.size, move list)
+    }
+
+    let groups: Vec<DuplicateGroup> = []
+    let keys = buckets.keys_view()
+    for ki in 0..keys.len {
+        let size = keys[ki]
+        let .Some(paths) = buckets.get_view(size) else { continue }
+        if paths.len() < 2u64 { continue }
+
+        // Stage 1: 64 KB head SHA-256
+        let head_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+        for pi in 0..paths.len() {
+            let p = paths[pi].clone()
+            let head_bytes = try { std.sys.Fs.read_regular_bounded_nofollow(p, HEAD_HASH_BYTES)? } catch {
+                std.sys.IoError { .. } => continue
+            }
+            let digest = std.crypto.sha256(head_bytes.view_of())
+            let hex = std.enc.hex_str(digest)
+            let hlist = head_map.remove(hex) ?? []
+            hlist.push(p.clone())
+            head_map.insert(move hex, move hlist)
+        }
+
+        let hkeys = head_map.keys_view()
+        for hi in 0..hkeys.len {
+            let hhex = hkeys[hi]
+            let .Some(hpaths) = head_map.get_view(hhex) else { continue }
+            if hpaths.len() < 2u64 { continue }
+            if size <= HEAD_HASH_BYTES {
+                let copy_paths: Vec<str> = []
+                for idx in 0..hpaths.len() { copy_paths.push(hpaths[idx].clone()) }
+                let short = if hhex.len() >= 12u64 { hhex[0u64..12u64].clone() } else { hhex.clone() }
+                groups.push(DuplicateGroup {
+                    sha256_short: move short,
+                    file_size: size,
+                    paths: move copy_paths,
+                })
+            } else if size <= 67108864u64 {
+                // Stage 2: full SHA-256 verification (bounded at 64 MB for responsiveness)
+                let full_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+                for idx in 0..hpaths.len() {
+                    let fp = hpaths[idx].clone()
+                    let full_bytes = try { std.sys.Fs.read_regular_bounded_nofollow(fp, size)? } catch {
+                        std.sys.IoError { .. } => continue
+                    }
+                    let fdigest = std.crypto.sha256(full_bytes.view_of())
+                    let fhex = std.enc.hex_str(fdigest)
+                    let flist = full_map.remove(fhex) ?? []
+                    flist.push(fp.clone())
+                    full_map.insert(move fhex, move flist)
+                }
+                let fkeys = full_map.keys_view()
+                for fi in 0..fkeys.len {
+                    let fhex = fkeys[fi]
+                    let .Some(fpaths) = full_map.get_view(fhex) else { continue }
+                    if fpaths.len() < 2u64 { continue }
+                    let copy_paths: Vec<str> = []
+                    for idx in 0..fpaths.len() { copy_paths.push(fpaths[idx].clone()) }
+                    let short = if fhex.len() >= 12u64 { fhex[0u64..12u64].clone() } else { fhex.clone() }
+                    groups.push(DuplicateGroup {
+                        sha256_short: move short,
+                        file_size: size,
+                        paths: move copy_paths,
+                    })
+                }
+            }
+        }
+    }
+
+    let total_wasted: u64 = 0u64
+    for g in groups {
+        total_wasted += g.wasted_bytes()
+    }
+    DuplicateReport { groups: move groups, total_wasted: total_wasted }
+}

@@ -1,0 +1,137 @@
+namespace crimson_tree
+
+/// Neutralizes spreadsheet formula injection (CWE-1236) and RFC-4180 escapes CSV cells.
+pub fn escape_csv_cell(raw: str) -> str {
+    let trimmed = raw.trim()
+    let safe = if trimmed.starts_with("=") || trimmed.starts_with("+") || trimmed.starts_with("-") || trimmed.starts_with("@") {
+        "'${raw}"
+    } else {
+        raw.clone()
+    }
+    if safe.contains(",") || safe.contains("\"") || safe.contains("\n") || safe.contains("\r") {
+        let escaped = safe.replace("\"", "\"\"")
+        "\"${escaped}\""
+    } else {
+        move safe
+    }
+}
+
+/// Strictly escapes HTML entities to prevent XSS from untrusted filenames (CWE-79).
+pub fn escape_html(raw: str) -> str {
+    let s1 = raw.replace("&", "&amp;")
+    let s2 = s1.replace("<", "&lt;")
+    let s3 = s2.replace(">", "&gt;")
+    let s4 = s3.replace("\"", "&quot;")
+    s4.replace("'", "&#39;")
+}
+
+pub fn export_csv(path: str, tree: ScanTree, metrics: Vec<NodeMetrics>) -> Result<(), str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("Type,Level,Name,SizeBytes,AllocatedBytes,Files,Folders,Modified,Attributes,FullPath\n")
+    for i in 0..tree.nodes.len() {
+        if i >= metrics.len() || !metrics[i].visible { continue }
+        let node = tree.nodes[i]
+        let m = metrics[i]
+        let kind = if node.is_dir { "DIR" } else { "FILE" }
+        out.push_str("${kind},${node.depth},${escape_csv_cell(node.name)},${m.size},${m.allocated},${m.file_count},${m.folder_count},${escape_csv_cell(format_date_from_epoch(node.modified_sec))},${escape_csv_cell(node.attr_string)},${escape_csv_cell(node.path)}\n")
+    }
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to write CSV file")
+    }
+    .Ok(())
+}
+
+pub fn export_json(path: str, tree: ScanTree, metrics: Vec<NodeMetrics>) -> Result<(), str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("[\n")
+    let first = true
+    for i in 0..tree.nodes.len() {
+        if i >= metrics.len() || !metrics[i].visible { continue }
+        let node = tree.nodes[i]
+        let m = metrics[i]
+        if !first { out.push_str(",\n") }
+        first = false
+        let name_q = json_quote(node.name)
+        let path_q = json_quote(node.path)
+        let attr_q = json_quote(node.attr_string)
+        let is_d = if node.is_dir { "true" } else { "false" }
+        out.push_str("  {\"is_dir\":${is_d},\"depth\":${node.depth},\"name\":${name_q},\"full_path\":${path_q},\"size_bytes\":${m.size},\"allocated_bytes\":${m.allocated},\"files\":${m.file_count},\"folders\":${m.folder_count},\"modified_epoch\":${node.modified_sec},\"attributes\":${attr_q}}")
+    }
+    out.push_str("\n]\n")
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to write JSON file")
+    }
+    .Ok(())
+}
+
+priv fn json_quote(s: str) -> str {
+    let e1 = s.replace("\\", "\\\\")
+    let e2 = e1.replace("\"", "\\\"")
+    let e3 = e2.replace("\n", "\\n")
+    let e4 = e3.replace("\r", "\\r")
+    let e5 = e4.replace("\t", "\\t")
+    "\"${e5}\""
+}
+
+pub fn export_markdown(
+    path: str,
+    tree: ScanTree,
+    metrics: Vec<NodeMetrics>,
+    unit: SizeUnit,
+    decimals: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let total: u64 = if tree.root_id is .Some(r) && r < metrics.len() { metrics[r].allocated } else { 0u64 }
+    let safe_root = tree.root_path.replace("`", "\\`").replace("\r", " ").replace("\n", " ")
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("# CrimsonTree Disk Report\n\n- **Root:** `${safe_root}`\n- **Allocated:** ${format_size(total, unit, decimals)}\n- **Files:** ${format_count(tree.total_files())}\n- **Folders:** ${format_count(tree.total_folders())}\n\n| Folder | Allocated | Size | % | Files | Modified |\n|---|---:|---:|---:|---:|---|\n")
+
+    let emitted: u64 = 0u64
+    for i in 0..tree.nodes.len() {
+        if emitted >= 200u64 { break }
+        if i >= metrics.len() || !metrics[i].visible { continue }
+        let n = tree.nodes[i]
+        if !n.is_dir || n.depth > 2u32 { continue }
+        let m = metrics[i]
+        let pct = if total > 0u64 { (m.allocated.to_f64() / total.to_f64()) * 100.0 } else { 0.0 }
+        let safe_name = n.name.replace("|", "\\|")
+        out.push_str("| ${safe_name} | ${format_size(m.allocated, unit, decimals)} | ${format_size(m.size, unit, decimals)} | ${format_percent(pct)} | ${format_count(m.file_count)} | ${format_date_from_epoch(n.modified_sec)} |\n")
+        emitted += 1u64
+    }
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to write Markdown file")
+    }
+    .Ok(())
+}
+
+pub fn export_html(
+    path: str,
+    tree: ScanTree,
+    metrics: Vec<NodeMetrics>,
+    unit: SizeUnit,
+    decimals: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let total: u64 = if tree.root_id is .Some(r) && r < metrics.len() { metrics[r].allocated } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    let root_esc = escape_html(tree.root_path)
+    let total_esc = escape_html(format_size(total, unit, decimals))
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n<title>CrimsonTree Report — ${root_esc}</title>\n<style>\nbody { background:#0A0A0A; color:#E3E1DD; font-family:-apple-system,Segoe UI,sans-serif; margin:32px; }\nh1 { color:#DC1F3A; margin:0 0 6px; letter-spacing:-0.02em; }\n.meta { color:#8A8A8A; margin-bottom:24px; font-size:13px; font-family:monospace; }\ntable { width:100%; border-collapse:collapse; background:#0F0F0F; border:1px solid #23211E; }\nth,td { padding:8px 12px; border-bottom:1px solid #1E1C1A; text-align:left; font-size:13px; }\nth { background:#141414; color:#A2A2A2; font-weight:600; font-family:monospace; }\n.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; font-family:monospace; }\n.bar { position:relative; background:#1A1918; height:16px; border-radius:2px; min-width:90px; overflow:hidden; }\n.bar span { position:absolute; left:0; top:0; bottom:0; background:#DC1F3A; }\n.bar em { position:relative; font-style:normal; font-size:11px; padding-right:6px; line-height:16px; }\n</style>\n</head>\n<body>\n<h1>CRIMSONTREE REPORT</h1>\n<div class=\"meta\">${root_esc} &middot; Allocated: ${total_esc} &middot; ${format_count(tree.total_files())} files &middot; ${format_count(tree.total_folders())} folders</div>\n<table>\n<thead><tr><th>Path</th><th class=\"num\">Allocated</th><th class=\"num\">Size</th><th class=\"num\">Share</th><th class=\"num\">Files</th><th>Modified</th></tr></thead>\n<tbody>\n")
+
+    let emitted: u64 = 0u64
+    for i in 0..tree.nodes.len() {
+        if emitted >= 300u64 { break }
+        if i >= metrics.len() || !metrics[i].visible { continue }
+        let n = tree.nodes[i]
+        if !n.is_dir || n.depth > 3u32 { continue }
+        let m = metrics[i]
+        let pct = if total > 0u64 { (m.allocated.to_f64() / total.to_f64()) * 100.0 } else { 0.0 }
+        let pct_str = format_fixed(pct, 1u64)
+        out.push_str("<tr><td>${escape_html(n.path)}</td><td class=\"num\">${escape_html(format_size(m.allocated, unit, decimals))}</td><td class=\"num\">${escape_html(format_size(m.size, unit, decimals))}</td><td class=\"num\"><div class=\"bar\"><span style=\"width:${pct_str}%\"></span><em>${pct_str}%</em></div></td><td class=\"num\">${format_count(m.file_count)}</td><td>${escape_html(format_date_from_epoch(n.modified_sec))}</td></tr>\n")
+        emitted += 1u64
+    }
+
+    out.push_str("</tbody>\n</table>\n</body>\n</html>\n")
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to write HTML file")
+    }
+    .Ok(())
+}

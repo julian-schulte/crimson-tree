@@ -1,0 +1,330 @@
+namespace crimson_tree
+
+@derive(Copy, Eq, Show)
+pub enum TreemapDock {
+    Right,
+    Bottom,
+}
+
+@derive(Copy)
+pub struct TreemapOptions {
+    pub visible: bool = true
+    pub dock: TreemapDock = .Right
+    pub detail_level: u32 = 3u32
+    pub show_single_files: bool = true
+    pub show_hierarchy: bool = false
+    pub show_legend: bool = true
+    pub show_labels: bool = true
+    pub show_free_space: bool = false
+}
+
+pub struct TileItem {
+    pub node_id: Option<u64>
+    pub label: str
+    pub weight: f64
+    pub size_bytes: u64
+    pub is_dir: bool
+    pub color: ui.Color
+}
+
+pub struct RenderedTile {
+    pub node_id: Option<u64>
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub label: str
+    pub size_bytes: u64
+    pub is_dir: bool
+    pub color: ui.Color
+}
+
+pub fn metric_weight(m: NodeMetrics, mode: DisplayMode) -> f64 {
+    match mode {
+        .Allocated => m.allocated.to_f64()
+        .Size | .Percent => m.size.to_f64()
+        .FileCount => (if m.file_count > 0u64 { m.file_count } else { 1u64 }).to_f64()
+    }
+}
+
+pub fn compute_treemap_tiles(
+    tree: ScanTree,
+    metrics: Vec<NodeMetrics>,
+    focus_node: u64,
+    opts: TreemapOptions,
+    mode: DisplayMode,
+    unit: SizeUnit,
+    decimals: u64,
+    i18n: I18n,
+    w: f32,
+    h: f32,
+) -> Vec<RenderedTile> {
+    let tiles: Vec<RenderedTile> = []
+    if focus_node >= tree.nodes.len() || focus_node >= metrics.len() || w < 16.0 || h < 16.0 {
+        return tiles
+    }
+    let focus_m = metrics[focus_node]
+    let view_total = metric_weight(focus_m, mode) + if opts.show_free_space && tree.drive_free > 0u64 && tree.root_id == .Some(focus_node) {
+        tree.drive_free.to_f64()
+    } else {
+        0.0
+    }
+    if view_total <= 0.0 { return tiles }
+
+    let root_items = build_children_items(tree, metrics, focus_node, 0u32, mode, opts.show_single_files)
+    if opts.show_free_space && tree.drive_free > 0u64 && tree.root_id == .Some(focus_node) {
+        let fl = i18n.tf1("treemap.freeSpaceTile", "size", format_size(tree.drive_free, unit, decimals))
+        root_items.push(TileItem {
+            node_id: .None,
+            label: move fl,
+            weight: tree.drive_free.to_f64(),
+            size_bytes: tree.drive_free,
+            is_dir: false,
+            color: ui.Color.srgb(28u8, 27u8, 26u8, 1.0),
+        })
+    }
+
+    layout_recursive(tree, metrics, root_items, 4.0, 4.0, w - 8.0, h - 8.0, 0u32, opts, mode, view_total, mut tiles)
+    tiles
+}
+
+priv fn build_children_items(
+    tree: ScanTree,
+    metrics: Vec<NodeMetrics>,
+    dir_id: u64,
+    depth: u32,
+    mode: DisplayMode,
+    include_files: bool,
+) -> Vec<TileItem> {
+    let items: Vec<TileItem> = []
+    let node = tree.nodes[dir_id]
+
+    for idx in 0..node.subdirs.len() {
+        let cid = node.subdirs[idx]
+        if cid >= metrics.len() || !metrics[cid].visible { continue }
+        let m = metrics[cid]
+        let wt = metric_weight(m, mode)
+        if wt <= 0.0 { continue }
+        items.push(TileItem {
+            node_id: .Some(cid),
+            label: tree.nodes[cid].name.clone(),
+            weight: wt,
+            size_bytes: if mode is .Allocated { m.allocated } else { m.size },
+            is_dir: true,
+            color: folder_tile_color(depth, idx),
+        })
+    }
+
+    if include_files {
+        for fid in node.direct_files {
+            if fid >= metrics.len() || !metrics[fid].visible { continue }
+            let m = metrics[fid]
+            let wt = metric_weight(m, mode)
+            if wt <= 0.0 { continue }
+            let f = tree.nodes[fid]
+            items.push(TileItem {
+                node_id: .Some(fid),
+                label: f.name.clone(),
+                weight: wt,
+                size_bytes: if mode is .Allocated { m.allocated } else { m.size },
+                is_dir: false,
+                color: category_color(f.extension, depth),
+            })
+        }
+    }
+
+    // Sort descending by weight
+    sort_tile_items(mut items)
+    items
+}
+
+priv fn sort_tile_items(mut items: Vec<TileItem>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let cw = items[i].weight
+            let j = i
+            while j >= gap && items[j - gap].weight < cw {
+                let tmp = TileItem {
+                    node_id: items[j].node_id,
+                    label: items[j].label.clone(),
+                    weight: items[j].weight,
+                    size_bytes: items[j].size_bytes,
+                    is_dir: items[j].is_dir,
+                    color: items[j].color,
+                }
+                items[j] = TileItem {
+                    node_id: items[j - gap].node_id,
+                    label: items[j - gap].label.clone(),
+                    weight: items[j - gap].weight,
+                    size_bytes: items[j - gap].size_bytes,
+                    is_dir: items[j - gap].is_dir,
+                    color: items[j - gap].color,
+                }
+                items[j - gap] = move tmp
+                j -= gap
+            }
+        }
+        gap /= 2u64
+    }
+}
+
+priv fn layout_recursive(
+    tree: ScanTree,
+    metrics: Vec<NodeMetrics>,
+    items: Vec<TileItem>,
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    depth: u32,
+    opts: TreemapOptions,
+    mode: DisplayMode,
+    view_total: f64,
+    mut out: Vec<RenderedTile>,
+) {
+    if items.is_empty() || bw < 6.0 || bh < 6.0 || out.len() >= 220u64 { return }
+    let min_area: f32 = match opts.detail_level {
+        1u32 => 1600.0
+        2u32 => 800.0
+        3u32 => 420.0
+        4u32 => 220.0
+        5u32 => 120.0
+        _ => 70.0
+    }
+
+    let rects = squarify_rects(items, bx, by, bw, bh)
+    for i in 0..items.len() {
+        if out.len() >= 220u64 { break }
+        let r = rects[i]
+        if r.w < 3.0 || r.h < 3.0 { continue }
+        let item = items[i]
+        let area = r.w * r.h
+        let pct = if view_total > 0.0 { (item.weight / view_total) * 100.0 } else { 0.0 }
+        let dominant_passthrough = pct > 65.0 && depth < opts.detail_level + 3u32
+        let can_recurse = item.is_dir
+            && (depth + 1u32 < opts.detail_level || dominant_passthrough)
+            && area > min_area * 1.8
+            && r.w > 34.0
+            && r.h > 30.0
+
+        if opts.show_hierarchy || !can_recurse {
+            out.push(RenderedTile {
+                node_id: item.node_id,
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+                label: item.label.clone(),
+                size_bytes: item.size_bytes,
+                is_dir: item.is_dir,
+                color: item.color,
+            })
+        }
+
+        if can_recurse {
+            if item.node_id is .Some(nid) {
+                let child_items = build_children_items(tree, metrics, nid, depth + 1u32, mode, opts.show_single_files)
+                if !child_items.is_empty() {
+                    let ix = if opts.show_hierarchy { r.x + 3.0 } else { r.x + 1.0 }
+                    let iy = if opts.show_hierarchy { r.y + 19.0 } else { r.y + 1.0 }
+                    let iw = if opts.show_hierarchy { r.w - 6.0 } else { r.w - 2.0 }
+                    let ih = if opts.show_hierarchy { r.h - 22.0 } else { r.h - 2.0 }
+                    if iw > 8.0 && ih > 8.0 {
+                        layout_recursive(tree, metrics, child_items, ix, iy, iw, ih, depth + 1u32, opts, mode, view_total, mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bruls-Huizing-van Wijk Squarified Treemap layout returning exact GPU rects.
+pub fn squarify_rects(items: Vec<TileItem>, bx: f32, by: f32, bw: f32, bh: f32) -> Vec<ui.Rect> {
+    let n = items.len()
+    let results: Vec<ui.Rect> = Vec.filled<ui.Rect>(n, ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let total_weight: f64 = 0.0
+    for it in items { total_weight += it.weight }
+    if total_weight <= 0.0 || bw <= 0.0 || bh <= 0.0 { return results }
+
+    let total_area = bw.to_f64() * bh.to_f64()
+    let areas: Vec<f64> = Vec.with_capacity<f64>(n)
+    for it in items {
+        areas.push((it.weight / total_weight) * total_area)
+    }
+
+    let rx = bx
+    let ry = by
+    let rw = bw
+    let rh = bh
+    let idx: u64 = 0u64
+
+    while idx < n && rw > 0.5 && rh > 0.5 {
+        let short_side = (if rw < rh { rw } else { rh }).to_f64()
+        let ss = if short_side < 1.0 { 1.0 } else { short_side }
+        let row_end = idx + 1u64
+        let row_sum = areas[idx]
+        let row_min = areas[idx]
+        let row_max = areas[idx]
+        let best_worst = worst_aspect(row_sum, row_min, row_max, ss)
+
+        while row_end < n {
+            let next_a = areas[row_end]
+            let cand_sum = row_sum + next_a
+            let cand_min = if next_a < row_min { next_a } else { row_min }
+            let cand_max = if next_a > row_max { next_a } else { row_max }
+            let cand_worst = worst_aspect(cand_sum, cand_min, cand_max, ss)
+            if cand_worst <= best_worst {
+                row_sum = cand_sum
+                row_min = cand_min
+                row_max = cand_max
+                best_worst = cand_worst
+                row_end += 1u64
+            } else {
+                break
+            }
+        }
+
+        if rw >= rh {
+            let strip_w_f = row_sum / rh.to_f64()
+            let strip_w = if strip_w_f.to_f32() > rw { rw } else { strip_w_f.to_f32() }
+            let y = ry
+            let bot_limit = ry + rh
+            for j in idx..row_end {
+                let h = if row_sum > 0.0 { ((areas[j] / row_sum) * rh.to_f64()).to_f32() } else { 0.0 }
+                let bottom = if j + 1u64 == row_end { bot_limit } else if y + h > bot_limit { bot_limit } else { y + h }
+                results[j] = ui.Rect { x: rx, y: y, w: strip_w, h: bottom - y }
+                y = bottom
+            }
+            rx += strip_w
+            rw -= strip_w
+        } else {
+            let strip_h_f = row_sum / rw.to_f64()
+            let strip_h = if strip_h_f.to_f32() > rh { rh } else { strip_h_f.to_f32() }
+            let x = rx
+            let right_limit = rx + rw
+            for j in idx..row_end {
+                let w = if row_sum > 0.0 { ((areas[j] / row_sum) * rw.to_f64()).to_f32() } else { 0.0 }
+                let right = if j + 1u64 == row_end { right_limit } else if x + w > right_limit { right_limit } else { x + w }
+                results[j] = ui.Rect { x: x, y: ry, w: right - x, h: strip_h }
+                x = right
+            }
+            ry += strip_h
+            rh -= strip_h
+        }
+
+        idx = row_end
+    }
+    results
+}
+
+priv fn worst_aspect(sum: f64, min_a: f64, max_a: f64, side: f64) -> f64 {
+    if sum <= 0.0 || min_a <= 0.0 || side <= 0.0 { return 1000000000.0 }
+    let s2 = sum * sum
+    let w2 = side * side
+    let a = (w2 * max_a) / s2
+    let b = s2 / (w2 * min_a)
+    if a > b { a } else { b }
+}

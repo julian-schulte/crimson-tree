@@ -2,64 +2,115 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn main() {
-    println!("cargo:rerun-if-changed=assets/icon.ico");
-    println!("cargo:rerun-if-changed=assets/icon.png");
-    println!("cargo:rerun-if-changed=assets/crimsontree.rc");
-
-    #[cfg(target_os = "windows")]
-    embed_windows_icon();
+fn find_blood_bin() -> PathBuf {
+    if let Ok(p) = env::var("BLOOD_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return pb;
+        }
+    }
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        let candidate = Path::new(&local_app_data)
+            .join("Programs")
+            .join("Blood")
+            .join("bin")
+            .join("blood.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("blood")
 }
 
-#[cfg(target_os = "windows")]
-fn embed_windows_icon() {
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_env != "msvc" {
-        return;
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    for file in [
+        "package.blood",
+        "package.lock",
+        "main.blood",
+        "app.blood",
+        "theme.blood",
+        "i18n.blood",
+        "model.blood",
+        "scanner.blood",
+        "analytics.blood",
+        "export.blood",
+        "treemap.blood",
+        "roots.blood",
+        "crimson_tree_tests.blood",
+        "native/win_icon.c",
+        "assets/icon.png",
+        "assets/icon.ico",
+        "assets/crimsontree.rc",
+        "locales/en/translation.json",
+        "locales/de/translation.json",
+    ] {
+        println!("cargo:rerun-if-changed={}", manifest_dir.join(file).display());
     }
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    // Embed Windows Explorer AppIcon into the launcher executable when rc.exe is available
+    #[cfg(windows)]
+    embed_windows_icon(&manifest_dir);
+
+    let blood = find_blood_bin();
+    let out_exe = manifest_dir.join("crimson-tree.exe");
+    let status = Command::new(&blood)
+        .current_dir(&manifest_dir)
+        .args(["build", "crimson_tree.main", "-o"])
+        .arg(&out_exe)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to invoke Blood compiler ({}): {e}", blood.display()));
+
+    if !status.success() {
+        panic!("blood build crimson_tree.main failed with status {status}");
+    }
+}
+
+#[cfg(windows)]
+fn embed_windows_icon(manifest_dir: &Path) {
     let rc_file = manifest_dir.join("assets").join("crimsontree.rc");
-    if !rc_file.exists() {
+    if !rc_file.is_file() {
         return;
     }
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let res_file = out_dir.join("crimsontree.res");
 
-    let Some(rc_exe) = find_rc_exe() else {
-        return;
-    };
+    let rc_bin = find_rc_exe();
+    let Some(rc_exe) = rc_bin else { return };
 
-    let status = Command::new(rc_exe)
+    let ok = Command::new(rc_exe)
+        .current_dir(manifest_dir)
         .arg("/nologo")
         .arg("/fo")
         .arg(&res_file)
         .arg(&rc_file)
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
 
-    if let Ok(s) = status {
-        if s.success() && res_file.exists() {
-            println!("cargo:rustc-link-arg-bins={}", res_file.display());
-        }
+    if ok && res_file.is_file() {
+        println!("cargo:rustc-link-arg={}", res_file.display());
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn find_rc_exe() -> Option<PathBuf> {
-    if let Ok(status) = Command::new("rc.exe").arg("/?").output() {
-        if status.status.success() || !status.stdout.is_empty() || !status.stderr.is_empty() {
-            return Some(PathBuf::from("rc.exe"));
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = std::fs::read_dir(kits) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        for v in versions.into_iter().rev() {
+            let cand = v.join("x64").join("rc.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
-
-    let kits_root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let entries = std::fs::read_dir(kits_root).ok()?;
-    let mut candidates: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path().join("x64").join("rc.exe"))
-        .filter(|p| p.exists())
-        .collect();
-    candidates.sort();
-    candidates.pop()
+    None
 }
