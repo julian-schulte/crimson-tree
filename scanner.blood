@@ -202,7 +202,8 @@ pub fn load_always_admin() -> bool needs { std.sys.Env, std.sys.Fs } {
     raw.contains("\"always_admin\":true") || raw.contains("\"always_admin\": true")
 }
 
-/// Persists "Always run as Administrator" in `%APPDATA%\CrimsonTree\settings.json` and Windows AppCompatFlags.
+/// Persists "Always run as Administrator" cleanly in `%APPDATA%\CrimsonTree\settings.json`.
+/// Avoids setting AppCompatFlags `RUNASADMIN` on the binary so non-interactive launchers never fail with Win32 error 740.
 pub fn save_always_admin(exe_path: str, enabled: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let dir = std.sys.Env.var("APPDATA") ?? ""
     if !dir.is_empty() {
@@ -212,13 +213,10 @@ pub fn save_always_admin(exe_path: str, enabled: bool) needs { std.sys.Env, std.
         let json = if enabled { "{\"always_admin\":true}\n" } else { "{\"always_admin\":false}\n" }
         let _wr = try { std.sys.Fs.write(cfg_path, std.bytes.of_str(json))?; true } catch { std.sys.IoError { .. } => false }
     }
+    // Remove any legacy AppCompatFlags RUNASADMIN entry that would cause OS error 740 via CreateProcess
     if std.os.target_os() == 2u8 && !exe_path.is_empty() {
         let exe_b64 = std.enc.base64_str(std.bytes.of_str(normalize_windows_path(exe_path)).view_of(), .Standard)
-        let script = if enabled {
-            "$$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$k = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'; if (!(Test-Path $$k)) { New-Item -Path $$k -Force | Out-Null }; Set-ItemProperty -Path $$k -Name $$p -Value '~ RUNASADMIN' -Type String; 'OK'"
-        } else {
-            "$$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$k = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'; if (Test-Path $$k) { Remove-ItemProperty -Path $$k -Name $$p -ErrorAction SilentlyContinue }; 'OK'"
-        }
+        let script = "$$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$k = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'; if (Test-Path $$k) { Remove-ItemProperty -Path $$k -Name $$p -ErrorAction SilentlyContinue }; 'OK'"
         let _ = run_ps(script)
     }
 }
