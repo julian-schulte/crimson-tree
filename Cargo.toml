@@ -1,38 +1,8 @@
 [package]
 name = "crimson-tree"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2021"
-description = "CrimsonTree — Modern Blood-styled disk space analyzer with multi-threaded scanning, interactive squarified treemap, analytics, and i18next localization."
-license = "MIT"
-repository = "https://github.com/julian-schulte/crimson-tree"
+description = "Build and launch bridge for CrimsonTree (100% Blood native GPU app)"
+publish = false
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
-image = { version = "0.25", default-features = false, features = ["png"] }
-rayon = "1.12"
-rfd = "0.15"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-regex = "1"
-sha2 = "0.10"
-trash = "5"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_Storage_FileSystem",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_Threading",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
-] }
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = true

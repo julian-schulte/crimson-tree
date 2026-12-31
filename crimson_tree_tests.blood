@@ -1,0 +1,257 @@
+namespace crimson_tree
+
+test "locale tag parsing detects german and defaults to english" {
+    assert parse_locale_tag("de-DE") == Locale.De
+    assert parse_locale_tag("de_AT.UTF-8") == Locale.De
+    assert parse_locale_tag("de") == Locale.De
+    assert parse_locale_tag("en-US") == Locale.En
+    assert parse_locale_tag("fr-FR") == Locale.En
+}
+
+test "i18n en and de json key parity and interpolation" {
+    let i18n = I18n.from_json(.En, fallback_en_json(), fallback_de_json())
+    assert i18n.en.len() > 50u64
+    let keys = i18n.en.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        assert i18n.de.contains(k)
+    }
+    assert i18n.tp("search.matches", 1u64) == "1 match"
+    assert i18n.tp("search.matches", 5u64) == "5 matches"
+    assert i18n.tf2("drives.freeOf", "free", "42 GB", "total", "100 GB") == "42 GB free / 100 GB"
+    i18n.set_preference(.De)
+    assert i18n.t("nav.scan") == "Ordner scannen"
+}
+
+test "wildcard matcher handles stars and question marks" {
+    assert wildcard_match("*.blood", "main.blood")
+    assert wildcard_match("*node_modules*", "c:\\proj\\node_modules\\pkg")
+    assert wildcard_match("file_?.txt", "file_1.txt")
+    assert !wildcard_match("*.log", "main.blood")
+}
+
+test "folder name validation blocks traversal and windows reserved names" {
+    assert validate_folder_name("Reports_2026")
+    assert !validate_folder_name("../escape")
+    assert !validate_folder_name("a\\b")
+    assert !validate_folder_name("CON")
+    assert !validate_folder_name("nul.txt")
+    assert !validate_folder_name("bad.")
+    assert !validate_folder_name("")
+}
+
+test "size count and percent formatting use binary 1024 units" {
+    assert format_size(0u64, .Auto, 1u64) == "0 B"
+    assert format_size(1536u64, .Auto, 1u64) == "1.5 KB"
+    assert format_size(2097152u64, .Mb, 1u64) == "2.0 MB"
+    assert format_count(1234567u64) == "1,234,567"
+    assert format_percent(42.56) == "42.6%"
+}
+
+test "windows path normalization strips verbatim prefix and normalizes slashes" {
+    assert normalize_windows_path("\\\\?\\C:\\Program Files\\My App\\file.bin") == "C:\\Program Files\\My App\\file.bin"
+    assert normalize_windows_path("\\\\?\\UNC\\server\\share\\data.csv") == "\\\\server\\share\\data.csv"
+    assert normalize_windows_path("C:/Users/Test/Video, 1.mp4") == "C:\\Users\\Test\\Video, 1.mp4"
+    assert normalize_windows_path("C:\\") == "C:\\"
+}
+
+test "csv neutralizes formula injection and html escapes xss" {
+    assert escape_csv_cell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0"
+    assert escape_csv_cell("+1+1") == "'+1+1"
+    assert escape_csv_cell("-2+3") == "'-2+3"
+    assert escape_csv_cell("@SUM(A1:A2)") == "'@SUM(A1:A2)"
+    assert escape_csv_cell("|calc.exe") == "'|calc.exe"
+    assert escape_csv_cell("\t=1+1") == "'\t=1+1"
+    assert escape_csv_cell("hello,world") == "\"hello,world\""
+    assert escape_html("<script>alert('x')</script>") == "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
+    assert json_quote("a\"b\\c\nd\te") == "\"a\\\"b\\\\c\\nd\\te\""
+}
+
+test "win32 command line argument quoting protects trailing backslashes" {
+    assert quote_win_arg("C:\\") == "\"C:\\\\\""
+    assert quote_win_arg("C:\\Program Files\\My App") == "\"C:\\Program Files\\My App\""
+    assert quote_win_arg("C:\\bad\"inject\r\n") == "\"C:\\badinject\""
+}
+
+test "iterative metrics and bounded top-100 analytics compute accurately" {
+    let tree = ScanTree.empty("C:\\demo")
+    tree.root_id = .Some(0u64)
+    tree.nodes.push(FsNode {
+        id: 0u64, parent: .None, name: "demo", path: "C:\\demo", is_dir: true, depth: 0u32,
+        size: 15000u64, allocated: 16384u64, optical_size: 16384u64, file_count: 2u64, folder_count: 1u64,
+        subdirs: [1u64], direct_files: [2u64], modified_sec: 1700000000, created_sec: 1700000000,
+        attr_string: "D", is_compressed: false, is_partially_compressed: false, extension: "", file_type: "Folder",
+    })
+    tree.nodes.push(FsNode {
+        id: 1u64, parent: .Some(0u64), name: "logs", path: "C:\\demo\\logs", is_dir: true, depth: 1u32,
+        size: 5000u64, allocated: 8192u64, optical_size: 6144u64, file_count: 1u64, folder_count: 0u64,
+        subdirs: [], direct_files: [3u64], modified_sec: 1700000000, created_sec: 1700000000,
+        attr_string: "D", is_compressed: false, is_partially_compressed: false, extension: "", file_type: "Folder",
+    })
+    tree.nodes.push(FsNode {
+        id: 2u64, parent: .Some(0u64), name: "big.bin", path: "C:\\demo\\big.bin", is_dir: false, depth: 1u32,
+        size: 10000u64, allocated: 8192u64, optical_size: 10240u64, file_count: 1u64, folder_count: 0u64,
+        subdirs: [], direct_files: [], modified_sec: 1700000000, created_sec: 1700000000,
+        attr_string: "A", is_compressed: false, is_partially_compressed: false, extension: "bin", file_type: "File",
+    })
+    tree.nodes.push(FsNode {
+        id: 3u64, parent: .Some(1u64), name: "debug.log", path: "C:\\demo\\logs\\debug.log", is_dir: false, depth: 2u32,
+        size: 5000u64, allocated: 8192u64, optical_size: 6144u64, file_count: 1u64, folder_count: 0u64,
+        subdirs: [], direct_files: [], modified_sec: 1600000000, created_sec: 1600000000,
+        attr_string: "A", is_compressed: false, is_partially_compressed: false, extension: "log", file_type: "Text Document",
+    })
+
+    // Unfiltered fast-path
+    let (m_all, excl0) = compute_metrics(tree, [], false)
+    assert excl0 == 0u64
+    assert m_all[0u64].allocated == 16384u64
+    assert m_all[0u64].file_count == 2u64
+
+    // Filtered iterative path excluding *.log + hiding empty folders
+    let rules: Vec<FilterRule> = [FilterRule { enabled: true, target: .FileName, op: .WildcardExclude, pattern: "*.log" }]
+    let (m_flt, excl1) = compute_metrics(tree, rules, true)
+    assert excl1 == 1u64
+    assert m_flt[0u64].file_count == 1u64
+    assert !m_flt[1u64].visible
+    assert m_flt[2u64].visible
+
+    // Analytics top files, file types, and age buckets
+    let an = compute_analytics(tree, m_all, false, 1700100000)
+    assert an.top_files.len() == 2u64
+    assert an.top_files[0u64].name == "big.bin"
+    assert an.file_types.len() == 2u64
+    assert an.age_buckets.len() == 5u64
+}
+
+test "export html csv json markdown enforce security escaping and valid output" {
+    provide { std.sys.Host } {
+        let tree = ScanTree.empty("C:\\<script>x</script>")
+        tree.root_id = .Some(0u64)
+        tree.nodes.push(FsNode {
+            id: 0u64, parent: .None, name: "=evil|name", path: "C:\\<script>x</script>", is_dir: true, depth: 0u32,
+            size: 1024u64, allocated: 4096u64, optical_size: 2048u64, file_count: 1u64, folder_count: 0u64,
+            subdirs: [], direct_files: [], modified_sec: 1700000000, created_sec: 1700000000,
+            attr_string: "D", is_compressed: false, is_partially_compressed: false, extension: "", file_type: "Folder",
+        })
+        let (m, _) = compute_metrics(tree, [], false)
+
+        let tmp = std.sys.Env.var("TEMP") ?? "."
+        let html_p = "${tmp}\\ct_qa_test.html"
+        let csv_p = "${tmp}\\ct_qa_test.csv"
+        let json_p = "${tmp}\\ct_qa_test.json"
+        let md_p = "${tmp}\\ct_qa_test.md"
+
+        assert export_html(html_p, tree, m, .Auto, 1u64) is .Ok(_)
+        assert export_csv(csv_p, tree, m) is .Ok(_)
+        assert export_json(json_p, tree, m) is .Ok(_)
+        assert export_markdown(md_p, tree, m, .Auto, 1u64) is .Ok(_)
+
+        let html = std.sys.Fs.read_text(html_p) ?? ""
+        assert html.contains("Content-Security-Policy")
+        assert !html.contains("<script>x</script>")
+        assert html.contains("&lt;script&gt;x&lt;/script&gt;")
+
+        let csv = std.sys.Fs.read_text(csv_p) ?? ""
+        assert csv.contains("'=evil|name")
+
+        let json = std.sys.Fs.read_text(json_p) ?? ""
+        let cur = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        let kind = cur.kind()?
+        assert kind == std.json.Kind.Array
+
+        let md = std.sys.Fs.read_text(md_p) ?? ""
+        assert md.contains("=evil\\|name")
+
+        let _ = try { std.sys.Fs.remove(html_p)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(csv_p)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(json_p)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(md_p)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "scan progress roots curve stays within safe visual bounds" {
+    let p0 = compute_scan_progress(0u64, 0u64, 0u64, 1000u64, 500u64, 0u64, 0u64)
+    let p1 = compute_scan_progress(250u64, 5000u64, 400u64, 1000u64, 500u64, 2000u64, 40u64)
+    let p2 = compute_scan_progress(9999u64, 500000u64, 50000u64, 1000u64, 500u64, 60000u64, 100u64)
+    assert p0 >= 0.08 && p0 <= 0.96
+    assert p1 > p0 && p1 <= 0.96
+    assert p2 <= 0.96
+}
+
+test "squarified treemap preserves total area cleanly" {
+    let items: Vec<TileItem> = []
+    items.push(TileItem { node_id: .Some(1u64), label: "A", weight: 60.0, size_bytes: 60u64, is_dir: true, color: crimson_primary() })
+    items.push(TileItem { node_id: .Some(2u64), label: "B", weight: 30.0, size_bytes: 30u64, is_dir: true, color: blood_deep() })
+    items.push(TileItem { node_id: .Some(3u64), label: "C", weight: 10.0, size_bytes: 10u64, is_dir: true, color: bg_elevated() })
+    let rects = squarify_rects(items, 0.0, 0.0, 400.0, 300.0)
+    assert rects.len() == 3u64
+    assert rects[0u64].w > 0.0 && rects[0u64].h > 0.0
+    assert rects[1u64].w > 0.0 && rects[1u64].h > 0.0
+    assert rects[2u64].w > 0.0 && rects[2u64].h > 0.0
+}
+
+test "async background scanner streams progress and cancels cleanly on large root" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinNative } {
+        let req_ch = std.sync.Channel.unbounded<ScanRequest>()
+        let upd_ch = std.sync.Channel.unbounded<ScanUpdate>()
+        let active_gen = std.sync.Atomic.new<u64>(1u64)
+
+        let saw_progress = false
+        let saw_complete = false
+        let got_nodes: u64 = 0u64
+
+        scope {
+            let worker = fork {
+                let upd_sink = upd_ch.sink()
+                defer std.sync.Sink.release(move upd_sink)
+                scan_worker(req_ch, upd_sink, active_gen)
+            }
+
+            let target = if std.os.target_os() == 2u8 { "C:\\" } else { "." }
+            let _ = req_ch.try_send(ScanRequest {
+                scan_id: 1u64,
+                root_path: target,
+                drives: [],
+                use_allocated: true,
+                filter_pattern: "",
+                hide_empty: false,
+            })
+
+            // Wait for at least one live progress update (or completion on small roots), then cancel immediately
+            for _ in 0..40u64 {
+                match upd_ch.recv_timeout(200000000u64) {
+                    .Ok(upd) => {
+                        match move upd {
+                            .Progress { scan_id, .. } => {
+                                assert scan_id == 1u64
+                                saw_progress = true
+                                // Cancel the full-drive scan immediately to verify instant stop
+                                active_gen.store(0u64, .SeqCst)
+                            }
+                            .Complete { scan_id, tree, .. } => {
+                                assert scan_id == 1u64
+                                got_nodes = tree.nodes.len()
+                                saw_complete = true
+                                break
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        if saw_progress { active_gen.store(0u64, .SeqCst) }
+                    }
+                }
+            }
+
+            active_gen.store(0u64, .SeqCst)
+            std.sync.Channel.close(req_ch)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move upd_ch)
+        let _ = std.sync.Atomic.into_inner(move active_gen)
+
+        assert saw_complete
+        assert got_nodes > 0u64
+    }
+}

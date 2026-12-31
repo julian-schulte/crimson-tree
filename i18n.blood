@@ -1,0 +1,146 @@
+namespace crimson_tree
+
+@derive(Copy, Eq, Show)
+pub enum Locale {
+    En,
+    De,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LanguagePreference {
+    Auto,
+    En,
+    De,
+}
+
+pub fn locale_label(loc: Locale) -> str {
+    match loc {
+        .En => "EN"
+        .De => "DE"
+    }
+}
+
+pub fn locale_full_label(loc: Locale) -> str {
+    match loc {
+        .En => "English"
+        .De => "Deutsch"
+    }
+}
+
+/// Parses a BCP-47 or POSIX locale tag (e.g. "de-DE", "de_AT.UTF-8", "en-US") into a supported Locale.
+pub fn parse_locale_tag(tag: str) -> Locale {
+    let norm = std.text.ascii_lower_str(tag.trim())
+    if norm == "de" || norm.starts_with("de-") || norm.starts_with("de_") || norm.starts_with("german") {
+        .De
+    } else {
+        .En
+    }
+}
+
+/// Flattens a nested i18next JSON object into dotted key/value strings using `std.json.Cursor`.
+pub fn flatten_i18n_json(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    flatten_cursor("", mut cur, mut out)
+    out
+}
+
+priv fn flatten_cursor(prefix: str, mut cur: std.json.Cursor, mut out: Map<str, str>) {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    match kind {
+        std.json.Kind.Object => {
+            loop {
+                let next_f = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+                let .Some(f) = next_f else { break }
+                let fname = try { std.text.from_utf8(f.key_raw.to_vec())? } catch { std.Malformed { .. } => continue }
+                let key = if prefix.is_empty() { move fname } else { "${prefix}.${fname}" }
+                let fval = f.value
+                flatten_cursor(key, mut fval, mut out)
+            }
+        }
+        std.json.Kind.Str => {
+            let val = try { cur.as_str()? } catch { std.json.Bad { .. } => return }
+            out.insert(prefix.clone(), move val)
+        }
+        _ => {}
+    }
+}
+
+pub struct I18n {
+    pub preference: LanguagePreference
+    pub detected: Locale
+    pub locale: Locale
+    pub en: Map<str, str>
+    pub de: Map<str, str>
+}
+
+pub fn I18n.from_json(detected: Locale, en_json: str, de_json: str) -> I18n {
+    I18n {
+        preference: .Auto,
+        detected: detected,
+        locale: detected,
+        en: flatten_i18n_json(en_json),
+        de: flatten_i18n_json(de_json),
+    }
+}
+
+pub fn I18n.set_preference(mut i: I18n, pref: LanguagePreference) {
+    i.preference = pref
+    i.locale = match pref {
+        .Auto => i.detected
+        .En => .En
+        .De => .De
+    }
+}
+
+pub fn I18n.t(i: I18n, key: str) -> str {
+    match i.locale {
+        .De => {
+            if i.de.get_view(key) is .Some(v) { return v.to_owned() }
+            if i.en.get_view(key) is .Some(v) { return v.to_owned() }
+            key.clone()
+        }
+        .En => {
+            if i.en.get_view(key) is .Some(v) { return v.to_owned() }
+            key.clone()
+        }
+    }
+}
+
+pub fn I18n.tf1(i: I18n, key: str, k1: str, v1: str) -> str {
+    let raw = i.t(key)
+    raw.replace("{{${k1}}}", v1)
+}
+
+pub fn I18n.tf2(i: I18n, key: str, k1: str, v1: str, k2: str, v2: str) -> str {
+    let s1 = i.tf1(key, k1, v1)
+    s1.replace("{{${k2}}}", v2)
+}
+
+pub fn I18n.tp(i: I18n, base_key: str, count: u64) -> str {
+    let suffix = if count == 1u64 { "one" } else { "other" }
+    let full = "${base_key}_${suffix}"
+    i.tf1(full, "count", "${count}")
+}
+
+/// Loads i18next JSON files from disk (`locales/{en,de}/translation.json`) relative to CWD or executable.
+pub fn load_i18n(detected: Locale, base_dir: str) -> I18n needs { std.sys.Fs } {
+    let en_path = "${base_dir}/locales/en/translation.json"
+    let de_path = "${base_dir}/locales/de/translation.json"
+    let en_raw = std.sys.Fs.read_text(en_path)
+        ?? std.sys.Fs.read_text("locales/en/translation.json")
+        ?? fallback_en_json()
+    let de_raw = std.sys.Fs.read_text(de_path)
+        ?? std.sys.Fs.read_text("locales/de/translation.json")
+        ?? fallback_de_json()
+    I18n.from_json(detected, en_raw, de_raw)
+}
+
+pub fn fallback_en_json() -> str {
+    r#"{"app":{"name":"CrimsonTree","tagline":"Disk Space Analyzer","version":"v2.0.0"},"nav":{"back":"Back","forward":"Forward","parent":"Up (Alt+Up)","atRoot":"Already at drive root","scan":"Scan Folder","stop":"Stop Scan","refresh":"Refresh (F5)","scanningBusy":"Scan in progress","newFolder":"New Folder","newInstance":"New Window","runAdmin":"Restart as Admin","export":"Export","filter":"Filter","options":"Options","settings":"Settings","columns":"Columns","about":"About","views":"Views","tools":"Tools"},"tabs":{"explorer":"Explorer","topFiles":"Top 100","fileTypes":"File Types","duplicates":"Duplicates","age":"Storage Age"},"mode":{"size":"Size","allocated":"Allocated","files":"Files","percent":"Percent"},"units":{"auto":"Auto","tb":"TB","gb":"GB","mb":"MB","kb":"KB","b":"B","decimals":"Decimals"},"expand":{"label":"Expand","level1":"Level 1","level2":"Level 2","level3":"Level 3","level4":"Level 4","all":"Expand All","collapse":"Collapse All"},"search":{"placeholder":"Search folders & files... (Ctrl+F)","clear":"Clear Search","noMatches":"No folders or files match \"{{query}}\".","matches_one":"{{count}} match","matches_other":"{{count}} matches"},"drives":{"label":"Drives","freeShort":"{{free}} free","freeOf":"{{free}} free / {{total}}","recent":"Recent","noRecent":"No recent scans"},"columns":{"name":"Name","size":"Size","allocated":"Allocated","files":"Files","folders":"Folders","percent":"Share","modified":"Modified","accessed":"Accessed","created":"Created","compression":"Compr.","attributes":"Attributes","fileType":"Type","avgSize":"Avg. File","dirLevel":"Level","pathLen":"Path Len","optical":"Optical Size","fullPath":"Full Path","containingPath":"Containing Path","owner":"Owner","reset":"Reset Defaults"},"treemap":{"title":"Storage Map","show":"Map","details":"Details","dockRight":"Right","dockBottom":"Bottom","lod":"Depth","singleFiles":"Files","cushion3d":"3D Cushion","hierarchy":"Headers","legend":"Legend","labels":"Labels","freeSpace":"Free Space","freeSpaceTile":"Free Space ({{size}})","zoomOut":"Zoom Out","empty":"Select a folder or drive to inspect.","catBinaries":"Binaries","catMedia":"Media","catImages":"Images","catArchives":"Archives","catCode":"Code","catDocs":"Docs","catOther":"Other"},"filter":{"title":"Pattern Filter","add":"Add Rule","clear":"Clear All","hideEmpty":"Hide Empty Folders","activeCount_one":"{{count}} filter","activeCount_other":"{{count}} filters","patternHint":"e.g. *.log or *node_modules*","invalidRegex":"Invalid regex"},"settings":{"title":"Settings","interfaceSection":"Interface","displaySection":"Display & Scanning","systemSection":"System & Export","advancedMode":"Advanced Mode","advancedHint":"Show power toolbars, all columns, filters, duplicates, storage age, and treemap controls.","language":"Language","languageAuto":"Auto ({{lang}})"},"options":{"sizeBars":"Inline Row Size Bars","compressedBlue":"Highlight Compressed","largeBold":"Bold Large Items (>=15%)","showTime":"Show Date With Time","showFiles":"Show Files in Tree","expandFiles":"Expand [Files] Groups","precedingValue":"Prefix Size in Name","showErrorsAfter":"Open Error Log After Scan","singleThread":"Single-Thread Scan","touchMode":"Spacious Density"},"admin":{"badge":"ADMIN","elevatedNote":"Running with Administrator privileges.","promptTitle":"Administrator Access Recommended","promptBody_one":"1 protected folder could not be read due to missing permissions. Restart CrimsonTree as Administrator to scan the entire location?","promptBody_other":"{{count}} protected folders could not be read due to missing permissions. Restart CrimsonTree as Administrator to scan the entire location?","bannerText_one":"1 folder skipped (access denied). Restart as Administrator for complete results.","bannerText_other":"{{count}} folders skipped (access denied). Restart as Administrator for complete results.","restartNow":"Restart as Admin","continueLimited":"Continue Anyway","viewErrors":"View Errors","dontAskSession":"Don't prompt again this session","preScanTitle":"Scan as Administrator?","preScanBody":"Protected folders in {{path}} may be skipped without Admin rights. Restart as Admin?","alwaysAdmin":"Always run as Administrator","alwaysAdminHint":"Automatically launch CrimsonTree with Administrator privileges on startup.","scanWithoutAdmin":"Scan Without Admin"},"context":{"openExplorer":"Open in Explorer","copyPath":"Copy Path","scanHere":"Scan Subfolder","newFolder":"Create Folder","recycle":"Move to Recycle Bin","expandBranch":"Expand Branch","collapseBranch":"Collapse Branch"},"dialogs":{"confirmRecycleTitle":"Move to Recycle Bin","confirmRecycleBody":"Move \"{{name}}\" ({{size}}) to the Recycle Bin?","newFolderTitle":"Create Folder","newFolderPrompt":"Folder name inside {{parent}}:","newFolderInvalid":"Use a plain folder name without / \\ : * ? \" < > | or reserved Windows names.","confirm":"Move to Trash","cancel":"Cancel","close":"Close","create":"Create Folder","errorsTitle":"Scan Warnings & Errors","noErrors":"No access errors recorded.","aboutBody":"Fast local disk space analyzer written in Blood. Multi-threaded scanning, squarified storage map, and zero telemetry.","adminNote":"Restart as Administrator to read protected system folders."},"export":{"csv":"Export CSV","json":"Export JSON","html":"Export HTML Report","markdown":"Export Markdown","saved":"Exported to {{path}}","failed":"Export failed: {{error}}"},"analytics":{"topFilesTitle":"Largest Files","topFilesEmpty":"No files scanned yet.","fileTypesTitle":"Storage by File Type","fileTypesOther":"(no ext)","filesUnit":"{{count}} files","duplicatesTitle":"Duplicate Files (SHA-256)","duplicatesRun":"Find Duplicates","duplicatesScanning":"Hashing candidates...","duplicatesSummary":"{{groups}} groups · {{wasted}} reclaimable","duplicatesEmpty":"Run duplicate scan to detect identical files by SHA-256.","duplicatesNone":"No duplicate files found.","ageTitle":"Storage by Last Modified Age","ageWeek":"< 7 Days","ageMonth":"7 – 30 Days","ageQuarter":"1 – 6 Months","ageYear":"6 – 12 Months","ageStale":"> 1 Year (Stale)"},"status":{"ready":"Ready","scanning":"Scanning {{path}}...","stopped":"Scan stopped (partial)","freeSpace":"Free: {{free}} / {{total}}","filesFolders":"{{files}} files · {{folders}} folders","excluded":"{{count}} filtered","cluster":"{{bytes}} B/cluster","elapsed":"{{ms}} ms","errors_one":"{{count}} error","errors_other":"{{count}} errors","copied":"Path copied","recycled":"Moved to Recycle Bin","folderCreated":"Folder created"},"virtual":{"filesGroup_one":"[{{count}} File]","filesGroup_other":"[{{count}} Files]"}}"#
+}
+
+pub fn fallback_de_json() -> str {
+    r#"{"app":{"name":"CrimsonTree","tagline":"Speicherplatz-Analyzer","version":"v2.0.0"},"nav":{"back":"Zurück","forward":"Vor","parent":"Hoch (Alt+↑)","atRoot":"Bereits auf Laufwerksebene","scan":"Ordner scannen","stop":"Scan stoppen","refresh":"Aktualisieren (F5)","scanningBusy":"Scan läuft gerade","newFolder":"Neuer Ordner","newInstance":"Neues Fenster","runAdmin":"Als Admin neu starten","export":"Export","filter":"Filter","options":"Optionen","settings":"Einstellungen","columns":"Spalten","about":"Info","views":"Ansichten","tools":"Werkzeuge"},"tabs":{"explorer":"Explorer","topFiles":"Top 100","fileTypes":"Dateitypen","duplicates":"Duplikate","age":"Dateialter"},"mode":{"size":"Größe","allocated":"Belegt","files":"Dateien","percent":"Prozent"},"units":{"auto":"Auto","tb":"TB","gb":"GB","mb":"MB","kb":"KB","b":"B","decimals":"Dezimalen"},"expand":{"label":"Aufklappen","level1":"Ebene 1","level2":"Ebene 2","level3":"Ebene 3","level4":"Ebene 4","all":"Alle öffnen","collapse":"Alle schließen"},"search":{"placeholder":"Ordner & Dateien suchen... (Strg+F)","clear":"Suche leeren","noMatches":"Keine Ordner oder Dateien passen zu „{{query}}“.","matches_one":"{{count}} Treffer","matches_other":"{{count}} Treffer"},"drives":{"label":"Laufwerke","freeShort":"{{free}} frei","freeOf":"{{free}} frei / {{total}}","recent":"Zuletzt","noRecent":"Keine letzten Scans"},"columns":{"name":"Name","size":"Größe","allocated":"Belegt","files":"Dateien","folders":"Ordner","percent":"Anteil","modified":"Geändert","accessed":"Zugriff","created":"Erstellt","compression":"Kompr.","attributes":"Attribute","fileType":"Typ","avgSize":"Ø Datei","dirLevel":"Ebene","pathLen":"Pfadlänge","optical":"Optische Größe","fullPath":"Vollständiger Pfad","containingPath":"Übergeordneter Pfad","owner":"Besitzer","reset":"Standard wiederherstellen"},"treemap":{"title":"Speicherkarte","show":"Karte","details":"Details","dockRight":"Rechts","dockBottom":"Unten","lod":"Tiefe","singleFiles":"Dateien","cushion3d":"3D-Kissen","hierarchy":"Kopfzeilen","legend":"Legende","labels":"Beschriftung","freeSpace":"Freier Speicher","freeSpaceTile":"Freier Speicher ({{size}})","zoomOut":"Rauszoomen","empty":"Ordner oder Laufwerk zum Analysieren wählen.","catBinaries":"Programme","catMedia":"Medien","catImages":"Bilder","catArchives":"Archive","catCode":"Code","catDocs":"Dokumente","catOther":"Sonstige"},"filter":{"title":"Muster-Filter","add":"Regel hinzufügen","clear":"Alle löschen","hideEmpty":"Leere Ordner ausblenden","activeCount_one":"{{count}} Filter","activeCount_other":"{{count}} Filter","patternHint":"z.B. *.log oder *node_modules*","invalidRegex":"Ungültige Regex"},"settings":{"title":"Einstellungen","interfaceSection":"Oberfläche","displaySection":"Anzeige & Scan","systemSection":"System & Export","advancedMode":"Erweiterter Modus","advancedHint":"Zeigt Profi-Werkzeugleisten, alle Spalten, Filter, Duplikate, Dateialter und Karten-Optionen.","language":"Sprache","languageAuto":"Auto ({{lang}})"},"options":{"sizeBars":"Größenbalken in Zeilen","compressedBlue":"Komprimierte blau zeigen","largeBold":"Große Elemente fett (>=15%)","showTime":"Datum mit Uhrzeit","showFiles":"Dateien im Baum zeigen","expandFiles":"[Dateien]-Gruppen öffnen","precedingValue":"Größe im Namen voranstellen","showErrorsAfter":"Fehlerprotokoll nach Scan öffnen","singleThread":"Einzel-Thread-Scan","touchMode":"Großzügige Abstände"},"admin":{"badge":"ADMIN","elevatedNote":"Läuft mit Administratorrechten.","promptTitle":"Administratorrechte empfohlen","promptBody_one":"1 geschützter Ordner konnte wegen fehlender Rechte nicht gelesen werden. CrimsonTree als Administrator neu starten, um alles vollständig zu scannen?","promptBody_other":"{{count}} geschützte Ordner konnten wegen fehlender Rechte nicht gelesen werden. CrimsonTree als Administrator neu starten, um alles vollständig zu scannen?","bannerText_one":"1 Ordner übersprungen (Zugriff verweigert). Als Admin neu starten für vollständige Ergebnisse.","bannerText_other":"{{count}} Ordner übersprungen (Zugriff verweigert). Als Admin neu starten für vollständige Ergebnisse.","restartNow":"Als Admin neu starten","continueLimited":"Trotzdem fortfahren","viewErrors":"Fehler anzeigen","dontAskSession":"In dieser Sitzung nicht erneut fragen","preScanTitle":"Als Administrator scannen?","preScanBody":"Ohne Adminrechte werden geschützte Ordner in {{path}} übersprungen. Als Admin starten?","alwaysAdmin":"Immer als Admin starten","alwaysAdminHint":"CrimsonTree beim Start automatisch mit Administratorrechten öffnen.","scanWithoutAdmin":"Ohne Admin scannen"},"context":{"openExplorer":"Im Explorer öffnen","copyPath":"Pfad kopieren","scanHere":"Unterordner scannen","newFolder":"Ordner erstellen","recycle":"In Papierkorb verschieben","expandBranch":"Zweig aufklappen","collapseBranch":"Zweig zuklappen"},"dialogs":{"confirmRecycleTitle":"In den Papierkorb","confirmRecycleBody":"„{{name}}“ ({{size}}) in den Papierkorb verschieben?","newFolderTitle":"Neuer Ordner","newFolderPrompt":"Ordnername in {{parent}}:","newFolderInvalid":"Bitte einen normalen Ordnernamen ohne / \\ : * ? \" < > | oder reservierte Namen eingeben.","confirm":"In Papierkorb","cancel":"Abbrechen","close":"Schließen","create":"Ordner anlegen","errorsTitle":"Scan-Warnungen & Fehler","noErrors":"Keine Zugriffsfehler aufgezeichnet.","aboutBody":"Schneller, lokaler Speicherplatz-Analyzer in Blood. Multi-Thread-Scan, Speicherkarte und komplett ohne Telemetrie.","adminNote":"Als Admin neu starten, damit auch geschützte Systemordner erfasst werden."},"export":{"csv":"Als CSV exportieren","json":"Als JSON exportieren","html":"Als HTML-Bericht exportieren","markdown":"Als Markdown exportieren","saved":"Exportiert nach {{path}}","failed":"Export fehlgeschlagen: {{error}}"},"analytics":{"topFilesTitle":"Größte Dateien","topFilesEmpty":"Noch keine Dateien gescannt.","fileTypesTitle":"Speicher nach Dateityp","fileTypesOther":"(ohne Endung)","filesUnit":"{{count}} Dateien","duplicatesTitle":"Doppelte Dateien (SHA-256)","duplicatesRun":"Duplikate suchen","duplicatesScanning":"Berechne Prüfsummen...","duplicatesSummary":"{{groups}} Gruppen · {{wasted}} freigebbar","duplicatesEmpty":"Duplikatsuche starten, um identische Dateien per SHA-256 zu finden.","duplicatesNone":"Keine doppelten Dateien gefunden.","ageTitle":"Speicher nach Änderungsdatum","ageWeek":"< 7 Tage","ageMonth":"7 – 30 Tage","ageQuarter":"1 – 6 Monate","ageYear":"6 – 12 Monate","ageStale":"> 1 Jahr (Altlasten)"},"status":{"ready":"Bereit","scanning":"Scanne {{path}}...","stopped":"Scan gestoppt (Teilergebnis)","freeSpace":"Frei: {{free}} / {{total}}","filesFolders":"{{files}} Dateien · {{folders}} Ordner","excluded":"{{count}} gefiltert","cluster":"{{bytes}} B/Cluster","elapsed":"{{ms}} ms","errors_one":"{{count}} Fehler","errors_other":"{{count}} Fehler","copied":"Pfad kopiert","recycled":"In Papierkorb verschoben","folderCreated":"Ordner erstellt"},"virtual":{"filesGroup_one":"[{{count}} Datei]","filesGroup_other":"[{{count}} Dateien]"}}"#
+}

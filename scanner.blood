@@ -1,0 +1,900 @@
+namespace crimson_tree
+
+/// Normalizes a Windows path for Shell/Explorer APIs (strips `\\?\` verbatim prefix, uses `\`).
+pub fn normalize_windows_path(path: str) -> str {
+    let s = path.replace("/", "\\")
+    let stripped = if s.starts_with("\\\\?\\UNC\\") {
+        let rest = s[8u64..s.len()].clone()
+        "\\\\${rest}"
+    } else if s.starts_with("\\\\?\\") {
+        s[4u64..s.len()].clone()
+    } else {
+        move s
+    }
+    if stripped.len() > 3u64 {
+        let end = stripped.len()
+        while end > 3u64 && stripped.byte(end - 1u64) == 92u8 {
+            end -= 1u64
+        }
+        stripped[0u64..end].clone()
+    } else {
+        move stripped
+    }
+}
+
+priv fn ps_encoded_utf16le(script: str) -> str {
+    let utf16: Vec<u8> = []
+    let pos: u64 = 0u64
+    while pos < script.len() {
+        let dec = std.text.decode_char(script, pos)
+        if dec.len == 0u64 { break }
+        pos += dec.len
+        let cp: u32 = dec.c
+        if cp <= 65535u32 {
+            utf16.push((cp & 255u32).to_u8())
+            utf16.push(((cp >> 8u32) & 255u32).to_u8())
+        } else {
+            let v = cp - 65536u32
+            let hi = 55296u32 + (v >> 10u32)
+            let lo = 56320u32 + (v & 1023u32)
+            utf16.push((hi & 255u32).to_u8())
+            utf16.push(((hi >> 8u32) & 255u32).to_u8())
+            utf16.push((lo & 255u32).to_u8())
+            utf16.push(((lo >> 8u32) & 255u32).to_u8())
+        }
+    }
+    std.enc.base64_str(utf16.view_of(), .Standard)
+}
+
+priv fn run_ps(script: str) -> str needs { std.sys.Process } {
+    let b64 = ps_encoded_utf16le(script)
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args.push("-NoProfile")
+    cmd.args.push("-NonInteractive")
+    cmd.args.push("-WindowStyle")
+    cmd.args.push("Hidden")
+    cmd.args.push("-ExecutionPolicy")
+    cmd.args.push("Bypass")
+    cmd.args.push("-EncodedCommand")
+    cmd.args.push(move b64)
+    cmd.timeout_ns = 12000000000u64
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    out.stdout.trim().clone()
+}
+
+/// Detects OS language automatically (CRIMSON_LANG override -> Windows UI culture -> POSIX env).
+pub fn detect_system_locale() -> Locale needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("CRIMSON_LANG") is .Some(v) {
+        if !v.trim().is_empty() { return parse_locale_tag(v) }
+    }
+    if std.os.target_os() == 2u8 {
+        let tag = run_ps("[System.Globalization.CultureInfo]::CurrentUICulture.Name")
+        if !tag.is_empty() { return parse_locale_tag(tag) }
+    }
+    if std.sys.Env.var("LC_ALL") is .Some(v) {
+        if !v.trim().is_empty() { return parse_locale_tag(v) }
+    }
+    if std.sys.Env.var("LC_MESSAGES") is .Some(v) {
+        if !v.trim().is_empty() { return parse_locale_tag(v) }
+    }
+    if std.sys.Env.var("LANG") is .Some(v) {
+        if !v.trim().is_empty() { return parse_locale_tag(v) }
+    }
+    .En
+}
+
+shareable extern service WinNative {
+    fn set_window_icon(path: [u8]) -> i32 = "ct_set_window_icon"
+    fn is_admin() -> i32 = "ct_is_admin"
+    fn relaunch_admin(exe: [u8], args: [u8], wait_for_exit: i32) -> i32 = "ct_relaunch_admin"
+    fn allocated_size(path: [u8], logical_size: u64, cluster_size: u64) -> u64 = "ct_allocated_size"
+}
+
+/// Returns true physical on-disk allocated bytes on Windows (exact for NTFS sparse, compressed & cloud files).
+pub fn file_allocated_bytes(path: str, logical_size: u64, cluster_size: u64) -> u64 needs { WinNative } {
+    if logical_size == 0u64 { return 0u64 }
+    if std.os.target_os() == 2u8 {
+        let b = std.bytes.of_str(path)
+        return WinNative.allocated_size(b.view_of(), logical_size, cluster_size)
+    }
+    if logical_size < 700u64 { logical_size } else { round_up_block(logical_size, cluster_size) }
+}
+
+/// Returns true if the current process runs with Administrator privileges on Windows (native Win32 token check).
+pub fn is_running_as_admin() -> bool needs { WinNative } {
+    if std.os.target_os() != 2u8 { return false }
+    WinNative.is_admin() != 0
+}
+
+/// Lists mounted drives with live total/free space and filesystem type.
+pub fn list_drives() -> Vec<DriveInfo> needs { std.sys.Process } {
+    let drives: Vec<DriveInfo> = []
+    if std.os.target_os() != 2u8 {
+        drives.push(DriveInfo {
+            path: "/",
+            letter: "/",
+            label: "Root",
+            fs_name: "POSIX",
+            total_bytes: 0u64,
+            free_bytes: 0u64,
+            cluster_size: 4096u64,
+        })
+        return drives
+    }
+    let script = "[System.IO.DriveInfo]::GetDrives() | Where-Object { $$_.IsReady -and ($$_.DriveType -in 'Fixed','Removable','Network','Ram') } | ForEach-Object { \"$$($$_.Name)|$$($$_.VolumeLabel)|$$($$_.DriveFormat)|$$($$_.TotalSize)|$$($$_.AvailableFreeSpace)\" }"
+    let raw = run_ps(script)
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts = trimmed.split("|")
+        if parts.len() < 5u64 { continue }
+        let path = parts[0u64].clone()
+        let label_raw = parts[1u64].clone()
+        let fs_name = parts[2u64].clone()
+        let total = std.num.parse_u64(parts[3u64]) ?? 0u64
+        let free = std.num.parse_u64(parts[4u64]) ?? 0u64
+        if total == 0u64 { continue }
+        let letter = if path.ends_with("\\") && path.len() >= 2u64 {
+            path[0u64..(path.len() - 1u64)].clone()
+        } else {
+            path.clone()
+        }
+        let label = if label_raw.is_empty() { "Local Disk (${letter})" } else { "${label_raw} (${letter})" }
+        drives.push(DriveInfo {
+            path: move path,
+            letter: move letter,
+            label: move label,
+            fs_name: move fs_name,
+            total_bytes: total,
+            free_bytes: free,
+            cluster_size: 4096u64,
+        })
+    }
+    drives
+}
+
+/// Safely reveals a file or opens a folder in Windows Explorer without quoting bugs.
+pub fn open_in_explorer(path: str, is_dir: bool) needs { std.sys.Process } {
+    let norm = normalize_windows_path(path)
+    let clean = norm.replace("\"", "")
+    if std.os.target_os() == 2u8 {
+        let cmd = std.sys.command("explorer.exe")
+        if is_dir {
+            cmd.raw_win_args = .Some("\"${clean}\"")
+        } else {
+            cmd.raw_win_args = .Some("/select,\"${clean}\"")
+        }
+        cmd.timeout_ns = 3000000000u64
+        let _launched = try { let _ = std.sys.Process.run(cmd)?; true } catch {
+            std.sys.IoError { .. } => false
+            std.sys.Nonzero { .. } => false
+        }
+    }
+}
+
+/// Opens a native Windows folder browser dialog and returns the selected path.
+pub fn pick_folder_dialog() -> Option<str> needs { std.sys.Process } {
+    if std.os.target_os() != 2u8 { return .None }
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.FolderBrowserDialog; $$d.UseDescriptionForTitle = $$true; if ($$d.ShowDialog() -eq 'OK') { $$d.SelectedPath }"
+    let res = run_ps(script)
+    if res.is_empty() { .None } else { .Some(move res) }
+}
+
+/// Opens a native Windows Save File dialog and returns the chosen path.
+pub fn save_file_dialog(default_name: str, ext: str) -> Option<str> needs { std.sys.Process } {
+    if std.os.target_os() != 2u8 { return .None }
+    let name_b64 = std.enc.base64_str(std.bytes.of_str(default_name).view_of(), .Standard)
+    let ext_b64 = std.enc.base64_str(std.bytes.of_str(ext).view_of(), .Standard)
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $$n = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${name_b64}')); $$x = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${ext_b64}')); $$d = New-Object System.Windows.Forms.SaveFileDialog; $$d.FileName = $$n; $$d.Filter = ($$x + '|*.' + $$x); if ($$d.ShowDialog() -eq 'OK') { $$d.FileName }"
+    let res = run_ps(script)
+    if res.is_empty() { .None } else { .Some(move res) }
+}
+
+/// Copies plain text to the Windows clipboard safely via Base64-decoded payload.
+pub fn copy_to_clipboard(text: str) needs { std.sys.Process } {
+    if std.os.target_os() != 2u8 { return }
+    let b64 = std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)
+    let script = "Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')))"
+    let _ = run_ps(script)
+}
+
+/// Moves a file or directory safely to the OS Recycle Bin (never permanent deletion).
+pub fn move_to_recycle_bin(path: str, is_dir: bool) -> bool needs { std.sys.Process } {
+    if std.os.target_os() != 2u8 { return false }
+    let norm = normalize_windows_path(path)
+    let b64 = std.enc.base64_str(std.bytes.of_str(norm).view_of(), .Standard)
+    let method = if is_dir { "DeleteDirectory" } else { "DeleteFile" }
+    let script = "Add-Type -AssemblyName Microsoft.VisualBasic; $$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); [Microsoft.VisualBasic.FileIO.FileSystem]::${method}($$p, 'OnlyErrorDialogs', 'SendToRecycleBin'); 'OK'"
+    run_ps(script) == "OK"
+}
+
+/// Loads persisted "Always run as Administrator" setting from `%APPDATA%\CrimsonTree\settings.json`.
+pub fn load_always_admin() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var("APPDATA") ?? ""
+    if dir.is_empty() { return false }
+    let cfg_path = "${dir}\\CrimsonTree\\settings.json"
+    let raw = std.sys.Fs.read_text(cfg_path) ?? ""
+    raw.contains("\"always_admin\":true") || raw.contains("\"always_admin\": true")
+}
+
+/// Persists "Always run as Administrator" cleanly in `%APPDATA%\CrimsonTree\settings.json`.
+/// Avoids setting AppCompatFlags `RUNASADMIN` on the binary so non-interactive launchers never fail with Win32 error 740.
+pub fn save_always_admin(exe_path: str, enabled: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = std.sys.Env.var("APPDATA") ?? ""
+    if !dir.is_empty() {
+        let cfg_dir = "${dir}\\CrimsonTree"
+        let _mk = try { std.sys.Fs.make_dir_all(cfg_dir)?; true } catch { std.sys.IoError { .. } => false }
+        let cfg_path = "${cfg_dir}\\settings.json"
+        let json = if enabled { "{\"always_admin\":true}\n" } else { "{\"always_admin\":false}\n" }
+        let _wr = try { std.sys.Fs.write(cfg_path, std.bytes.of_str(json))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    // Remove any legacy AppCompatFlags RUNASADMIN entry that would cause OS error 740 via CreateProcess
+    if std.os.target_os() == 2u8 && !exe_path.is_empty() {
+        let exe_b64 = std.enc.base64_str(std.bytes.of_str(normalize_windows_path(exe_path)).view_of(), .Standard)
+        let script = "$$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$k = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'; if (Test-Path $$k) { Remove-ItemProperty -Path $$k -Name $$p -ErrorAction SilentlyContinue }; 'OK'"
+        let _ = run_ps(script)
+    }
+}
+
+/// Safely quotes a single Windows command-line argument for `CommandLineToArgvW` (handles trailing `\`).
+pub fn quote_win_arg(raw: str) -> str {
+    let clean = raw.replace("\"", "").replace("\r", "").replace("\n", "")
+    let bs_count: u64 = 0u64
+    let idx = clean.len()
+    while idx > 0u64 && clean.byte(idx - 1u64) == 92u8 {
+        bs_count += 1u64
+        idx -= 1u64
+    }
+    let out = "\"${clean}"
+    for _ in 0..bs_count {
+        out.push("\\")
+    }
+    out.push("\"")
+    out
+}
+
+/// Relaunches CrimsonTree with native Win32 UAC (`ShellExecuteExW` `"runas"`) targeting `target_path`.
+/// When `wait_for_exit` is true, stays alive until the elevated window closes so parent launchers don't see an early exit.
+pub fn relaunch_as_admin(exe_path: str, target_path: str, wait_for_exit: bool) -> bool needs { WinNative } {
+    if std.os.target_os() != 2u8 || exe_path.is_empty() { return false }
+    let exe_norm = normalize_windows_path(exe_path)
+    let arg_str = "--no-auto-elevate ${quote_win_arg(normalize_windows_path(target_path))}"
+    let eb = std.bytes.of_str(exe_norm)
+    let ab = std.bytes.of_str(arg_str)
+    let wait_flag: i32 = if wait_for_exit { 1 } else { 0 }
+    WinNative.relaunch_admin(eb.view_of(), ab.view_of(), wait_flag) != 0
+}
+
+/// Queries current working directory cleanly via `std.sys.Fs` / OS fallback.
+pub fn current_dir_str() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.os.target_os() == 2u8 {
+        let cwd = run_ps("(Get-Location).Path")
+        if !cwd.is_empty() { return cwd }
+    }
+    std.sys.Env.var("PWD") ?? "."
+}
+
+/// Resolves the directory containing the running executable (or CWD).
+pub fn self_exe_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.arg0_bytes() is .Some(b) {
+        let s = std.text.from_utf8(b.view_of().to_vec()) ?? ""
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+pub fn describe_file_type(ext: str) -> str {
+    match ext {
+        "" => "File"
+        "exe" | "msi" | "com" => "Application"
+        "dll" | "sys" | "ocx" => "System Binary"
+        "blood" | "rs" | "py" | "js" | "ts" | "tsx" | "c" | "cpp" | "h" | "cs" | "go" | "java" => "Source Code"
+        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "cfg" => "Config / Data"
+        "md" | "txt" | "log" | "csv" => "Text Document"
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" => "Office / PDF"
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" | "psd" => "Image"
+        "mp4" | "mkv" | "mov" | "avi" | "webm" => "Video"
+        "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" => "Audio"
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" | "iso" => "Archive"
+        "pdb" | "rlib" | "rmeta" | "o" | "obj" | "lib" | "class" => "Build Artifact"
+        _ => "${ext} File"
+    }
+}
+
+pub fn extract_extension(name: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 { dot = .Some(i) }
+    }
+    let .Some(idx) = dot else { return "" }
+    if idx == 0u64 || idx + 1u64 >= name.len() { return "" }
+    let sub = name[(idx + 1u64)..name.len()].clone()
+    std.text.ascii_lower_str(sub)
+}
+
+pub fn leaf_name(path: str) -> str {
+    let norm = normalize_windows_path(path)
+    if norm.len() <= 3u64 { return norm }
+    let sep: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == 92u8 { sep = .Some(i) }
+    }
+    if sep is .Some(idx) {
+        if idx + 1u64 < norm.len() { return norm[(idx + 1u64)..norm.len()].clone() }
+    }
+    norm
+}
+
+pub fn parent_dir_path(path: str) -> Option<str> {
+    let norm = normalize_windows_path(path)
+    if norm.len() <= 3u64 { return .None }
+    let sep: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == 92u8 { sep = .Some(i) }
+    }
+    let .Some(idx) = sep else { return .None }
+    if idx <= 2u64 {
+        return .Some("${norm[0u64..idx]}\\")
+    }
+    .Some(norm[0u64..idx].clone())
+}
+
+pub fn join_child_path(parent: str, child: str) -> str {
+    if parent.ends_with("\\") || parent.ends_with("/") {
+        "${parent}${child}"
+    } else if std.os.target_os() == 2u8 {
+        "${parent}\\${child}"
+    } else {
+        "${parent}/${child}"
+    }
+}
+
+priv fn io_error_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied => "Access denied"
+        .NotPermitted => "Operation not permitted"
+        .NotFound => "Not found"
+        .NotDir => "Not a directory"
+        .IsDir => "Is a directory"
+        .Invalid => "Invalid path"
+        .TimedOut => "Timed out"
+        .Other { code } => "OS error ${code}"
+        _ => "I/O error"
+    }
+}
+
+priv fn io_is_access_denied(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied | .NotPermitted => true
+        .Other { code } => code == 5 || code == 13
+        _ => false
+    }
+}
+
+pub const MAX_SCAN_DEPTH: u32 = 64u32
+
+pub struct ScanRequest {
+    pub scan_id: u64
+    pub root_path: str
+    pub drives: Vec<DriveInfo>
+    pub use_allocated: bool
+    pub filter_pattern: str
+    pub hide_empty: bool
+}
+
+pub struct PreviewFolder {
+    pub name: str
+    pub path: str
+    pub allocated: u64
+    pub files: u64
+    pub folders: u64
+}
+
+pub enum ScanUpdate {
+    Progress {
+        scan_id: u64
+        root_path: str
+        files: u64
+        folders: u64
+        allocated: u64
+        size: u64
+        errors: u64
+        current_path: str
+        elapsed_ms: u64
+        top_preview: Vec<PreviewFolder>
+    }
+    Complete {
+        scan_id: u64
+        tree: ScanTree
+        metrics: Vec<NodeMetrics>
+        excluded_count: u64
+        analytics: TreeAnalytics
+    }
+}
+
+/// Scans `root_path` iteratively (stack-safe, cycle-safe) for synchronous callers (`--screenshot` & tests).
+pub fn scan_directory(root_path: str, drives: Vec<DriveInfo>) -> ScanTree needs { std.sys.Fs, std.sys.Clock, WinNative } {
+    let dummy_gen = std.sync.Atomic.new<u64>(1u64)
+    let dummy_ch = std.sync.Channel.new<ScanUpdate>(1u64)
+    let dummy_sink = dummy_ch.sink()
+    let tree = scan_directory_core(root_path, drives, 1u64, dummy_gen, dummy_sink, false)
+    std.sync.Sink.release(move dummy_sink)
+    std.sync.Channel.release(move dummy_ch)
+    let _ = std.sync.Atomic.into_inner(move dummy_gen)
+    tree
+}
+
+/// Dedicated background worker loop servicing scan requests without ever blocking the UI thread.
+pub fn scan_worker(
+    req_ch: std.sync.Channel<ScanRequest>,
+    upd_sink: std.sync.Sink<ScanUpdate>,
+    active_gen: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.sys.Clock, WinNative } {
+    loop {
+        let req = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        // Skip already superseded requests
+        if active_gen.load(.Relaxed) != req.scan_id {
+            continue
+        }
+        let tree = scan_directory_core(req.root_path, req.drives, req.scan_id, active_gen, upd_sink, true)
+
+        // Build filter rules and compute metrics & analytics off the UI thread
+        let rules: Vec<FilterRule> = []
+        if !req.filter_pattern.trim().is_empty() {
+            rules.push(FilterRule {
+                enabled: true,
+                target: .FullPath,
+                op: .WildcardExclude,
+                pattern: req.filter_pattern.clone(),
+            })
+        }
+        let (metrics, excl) = compute_metrics(tree, rules, req.hide_empty)
+        let now_sec = std.time.wall_ns() / 1000000000
+        let analytics = compute_analytics(tree, metrics, req.use_allocated, now_sec)
+
+        let _ = upd_sink.try_send(ScanUpdate.Complete {
+            scan_id: req.scan_id,
+            tree: move tree,
+            metrics: move metrics,
+            excluded_count: excl,
+            analytics: move analytics,
+        })
+    }
+}
+
+priv fn build_top_preview(tree: ScanTree, root_id: u64, top_alloc: Vec<u64>, top_files: Vec<u64>, top_folders: Vec<u64>) -> Vec<PreviewFolder> {
+    let out: Vec<PreviewFolder> = []
+    if tree.nodes.get_view(root_id) is .Some(root) {
+        let n = root.subdirs.len()
+        for i in 0..n {
+            let cid = root.subdirs[i]
+            let alloc = if i < top_alloc.len() { top_alloc[i] } else { 0u64 }
+            let files = if i < top_files.len() { top_files[i] } else { 0u64 }
+            let folders = if i < top_folders.len() { top_folders[i] } else { 0u64 }
+            if tree.nodes.get_view(cid) is .Some(cn) {
+                out.push(PreviewFolder {
+                    name: cn.name.clone(),
+                    path: cn.path.clone(),
+                    allocated: alloc,
+                    files: files,
+                    folders: folders,
+                })
+            }
+        }
+    }
+    // Sort preview folders descending by allocated bytes (small list: direct children of root)
+    let m = out.len()
+    let i: u64 = 1u64
+    while i < m {
+        let j = i
+        while j > 0u64 && out[j - 1u64].allocated < out[j].allocated {
+            let tmp = PreviewFolder {
+                name: out[j].name.clone(),
+                path: out[j].path.clone(),
+                allocated: out[j].allocated,
+                files: out[j].files,
+                folders: out[j].folders,
+            }
+            out[j] = PreviewFolder {
+                name: out[j - 1u64].name.clone(),
+                path: out[j - 1u64].path.clone(),
+                allocated: out[j - 1u64].allocated,
+                files: out[j - 1u64].files,
+                folders: out[j - 1u64].folders,
+            }
+            out[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn scan_directory_core(
+    root_path: str,
+    drives: Vec<DriveInfo>,
+    scan_id: u64,
+    active_gen: std.sync.Atomic<u64>,
+    upd_sink: std.sync.Sink<ScanUpdate>,
+    emit_progress: bool,
+) -> ScanTree needs { std.sys.Fs, std.sys.Clock, WinNative } {
+    let timer = std.time.Timer.start()
+    let norm_root = normalize_windows_path(root_path)
+    let tree = ScanTree.empty(norm_root)
+
+    // Match drive capacity stats for the scanned volume
+    let upper_root = std.text.ascii_lower_str(norm_root)
+    for d in drives {
+        if upper_root.starts_with(std.text.ascii_lower_str(d.path)) {
+            tree.drive_total = d.total_bytes
+            tree.drive_free = d.free_bytes
+            tree.cluster_size = d.cluster_size
+            break
+        }
+    }
+
+    let root_mod: i64 = 0
+    let root_cre: i64 = 0
+    let visited_dirs: Set<str> = Set.new<str>()
+    let root_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(norm_root)?) } catch { std.sys.IoError { .. } => .None }
+    if root_st is .Some(st) {
+        root_mod = st.modified.ns / 1000000000
+        root_cre = st.changed.ns / 1000000000
+        if st.inode != 0u64 || st.inode_hi != 0u64 {
+            visited_dirs.insert("${st.dev}:${st.inode}:${st.inode_hi}")
+        }
+    }
+
+    tree.nodes.push(FsNode {
+        id: 0u64,
+        parent: .None,
+        name: leaf_name(norm_root),
+        path: norm_root.clone(),
+        is_dir: true,
+        depth: 0u32,
+        size: 0u64,
+        allocated: 0u64,
+        optical_size: 0u64,
+        file_count: 0u64,
+        folder_count: 0u64,
+        subdirs: [],
+        direct_files: [],
+        modified_sec: root_mod,
+        created_sec: root_cre,
+        attr_string: "D",
+        is_compressed: false,
+        is_partially_compressed: false,
+        extension: "",
+        file_type: "Folder",
+    })
+    tree.root_id = .Some(0u64)
+
+    // Explicit iterative worklist: (dir_id, top_branch_idx) where top_branch_idx tracks which root subdir owns it
+    let work_id: Vec<u64> = []
+    let work_branch: Vec<i64> = []
+    let post_order: Vec<u64> = []
+    let top_alloc: Vec<u64> = []
+    let top_files: Vec<u64> = []
+    let top_folders: Vec<u64> = []
+
+    work_id.push(0u64)
+    work_branch.push(-1)
+
+    let live_files: u64 = 0u64
+    let live_folders: u64 = 0u64
+    let live_alloc: u64 = 0u64
+    let live_size: u64 = 0u64
+    let last_emit_ms: u64 = 0u64
+    let steps: u64 = 0u64
+    let stopped = false
+
+    if emit_progress {
+        let _ = upd_sink.try_send(ScanUpdate.Progress {
+            scan_id: scan_id,
+            root_path: norm_root.clone(),
+            files: 0u64,
+            folders: 0u64,
+            allocated: 0u64,
+            size: 0u64,
+            errors: 0u64,
+            current_path: norm_root.clone(),
+            elapsed_ms: 0u64,
+            top_preview: [],
+        })
+    }
+
+    while !work_id.is_empty() {
+        if active_gen.load(.Relaxed) != scan_id {
+            stopped = true
+            break
+        }
+        let dir_id = try { work_id.pop()? } catch { std.NotFound { .. } => break }
+        let branch_idx = try { work_branch.pop()? } catch { std.NotFound { .. } => break }
+        post_order.push(dir_id)
+
+        let dir_path = tree.nodes[dir_id].path.clone()
+        let dir_depth = tree.nodes[dir_id].depth
+        let dir_mod = tree.nodes[dir_id].modified_sec
+
+        if dir_depth >= MAX_SCAN_DEPTH { continue }
+
+        let entries = try { std.sys.Fs.list(dir_path)? } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if tree.errors.len() < 5000u64 {
+                    tree.errors.push(ScanError {
+                        path: if ep.is_empty() { dir_path.clone() } else { move ep },
+                        message: io_error_label(kind),
+                        is_access_denied: io_is_access_denied(kind),
+                    })
+                }
+                continue
+            }
+        }
+
+        let subdirs: Vec<u64> = []
+        let direct_files: Vec<u64> = []
+        let direct_size: u64 = 0u64
+        let direct_alloc: u64 = 0u64
+        let direct_opt: u64 = 0u64
+        let direct_file_count: u64 = 0u64
+        let max_mod = dir_mod
+
+        for entry in entries {
+            steps += 1u64
+            if (steps & 63u64) == 0u64 {
+                if active_gen.load(.Relaxed) != scan_id {
+                    stopped = true
+                    break
+                }
+                if emit_progress {
+                    let now_ms = timer.elapsed_ms()
+                    if now_ms >= last_emit_ms + 120u64 {
+                        last_emit_ms = now_ms
+                        let preview = build_top_preview(tree, 0u64, top_alloc, top_files, top_folders)
+                        let _ = upd_sink.try_send(ScanUpdate.Progress {
+                            scan_id: scan_id,
+                            root_path: norm_root.clone(),
+                            files: live_files,
+                            folders: live_folders,
+                            allocated: live_alloc,
+                            size: live_size,
+                            errors: tree.errors.len(),
+                            current_path: dir_path.clone(),
+                            elapsed_ms: now_ms,
+                            top_preview: move preview,
+                        })
+                    }
+                }
+            }
+
+            if entry.kind is .Symlink { continue }
+            let child_path = join_child_path(dir_path, entry.name)
+            match entry.kind {
+                .Dir => {
+                    let st = try { std.sys.Fs.lstat(child_path)? } catch {
+                        std.sys.IoError { kind, path: ep } => {
+                            if tree.errors.len() < 5000u64 {
+                                tree.errors.push(ScanError {
+                                    path: if ep.is_empty() { child_path.clone() } else { move ep },
+                                    message: io_error_label(kind),
+                                    is_access_denied: io_is_access_denied(kind),
+                                })
+                            }
+                            continue
+                        }
+                    }
+                    if st.kind is .Symlink { continue }
+                    if st.inode != 0u64 || st.inode_hi != 0u64 {
+                        let fid_key = "${st.dev}:${st.inode}:${st.inode_hi}"
+                        if visited_dirs.contains(fid_key) { continue }
+                        visited_dirs.insert(move fid_key)
+                    }
+
+                    let cid = tree.nodes.len()
+                    let cmod = st.modified.ns / 1000000000
+                    let ccre = st.changed.ns / 1000000000
+                    tree.nodes.push(FsNode {
+                        id: cid,
+                        parent: .Some(dir_id),
+                        name: entry.name.clone(),
+                        path: move child_path,
+                        is_dir: true,
+                        depth: dir_depth + 1u32,
+                        size: 0u64,
+                        allocated: 0u64,
+                        optical_size: 0u64,
+                        file_count: 0u64,
+                        folder_count: 0u64,
+                        subdirs: [],
+                        direct_files: [],
+                        modified_sec: cmod,
+                        created_sec: ccre,
+                        attr_string: if entry.hidden { "HD" } else { "D" },
+                        is_compressed: false,
+                        is_partially_compressed: false,
+                        extension: "",
+                        file_type: "Folder",
+                    })
+                    subdirs.push(cid)
+                    live_folders += 1u64
+
+                    let child_branch = if dir_id == 0u64 {
+                        let bi = top_alloc.len().to_i64()
+                        top_alloc.push(0u64)
+                        top_files.push(0u64)
+                        top_folders.push(0u64)
+                        bi
+                    } else {
+                        if branch_idx >= 0 {
+                            let bu = branch_idx.to_u64()
+                            if bu < top_folders.len() { top_folders[bu] += 1u64 }
+                        }
+                        branch_idx
+                    }
+                    work_id.push(cid)
+                    work_branch.push(child_branch)
+                }
+                .File => {
+                    let st = try { std.sys.Fs.lstat(child_path)? } catch {
+                        std.sys.IoError { kind, path: ep } => {
+                            if tree.errors.len() < 5000u64 {
+                                tree.errors.push(ScanError {
+                                    path: if ep.is_empty() { child_path.clone() } else { move ep },
+                                    message: io_error_label(kind),
+                                    is_access_denied: io_is_access_denied(kind),
+                                })
+                            }
+                            continue
+                        }
+                    }
+                    if st.kind is .Symlink { continue }
+                    let fsize = st.len
+                    let falloc = file_allocated_bytes(child_path, fsize, tree.cluster_size)
+                    let fcomp = fsize > 0u64 && falloc < fsize
+                    let fopt = round_up_block(fsize, ISO_SECTOR_BYTES)
+                    let fmod = st.modified.ns / 1000000000
+                    let fcre = st.changed.ns / 1000000000
+                    let ext = extract_extension(entry.name)
+                    let ftype = describe_file_type(ext)
+                    let attrs = if entry.hidden { "HA" } else { "A" }
+                    let fid = tree.nodes.len()
+                    tree.nodes.push(FsNode {
+                        id: fid,
+                        parent: .Some(dir_id),
+                        name: entry.name.clone(),
+                        path: move child_path,
+                        is_dir: false,
+                        depth: dir_depth + 1u32,
+                        size: fsize,
+                        allocated: falloc,
+                        optical_size: fopt,
+                        file_count: 1u64,
+                        folder_count: 0u64,
+                        subdirs: [],
+                        direct_files: [],
+                        modified_sec: fmod,
+                        created_sec: fcre,
+                        attr_string: attrs,
+                        is_compressed: fcomp,
+                        is_partially_compressed: false,
+                        extension: move ext,
+                        file_type: move ftype,
+                    })
+                    direct_size += fsize
+                    direct_alloc += falloc
+                    direct_opt += fopt
+                    direct_file_count += 1u64
+                    live_files += 1u64
+                    live_alloc += falloc
+                    live_size += fsize
+                    if branch_idx >= 0 {
+                        let bu = branch_idx.to_u64()
+                        if bu < top_alloc.len() {
+                            top_alloc[bu] += falloc
+                            top_files[bu] += 1u64
+                        }
+                    }
+                    if fmod > max_mod { max_mod = fmod }
+                    direct_files.push(fid)
+                }
+                _ => {}
+            }
+        }
+
+        tree.nodes[dir_id].size = direct_size
+        tree.nodes[dir_id].allocated = direct_alloc
+        tree.nodes[dir_id].optical_size = direct_opt
+        tree.nodes[dir_id].file_count = direct_file_count
+        tree.nodes[dir_id].modified_sec = max_mod
+        tree.nodes[dir_id].subdirs = move subdirs
+        tree.nodes[dir_id].direct_files = move direct_files
+
+        // Emit first progress quickly as soon as root directory listing completes
+        if dir_id == 0u64 && emit_progress {
+            let now_ms = timer.elapsed_ms()
+            last_emit_ms = now_ms
+            let preview = build_top_preview(tree, 0u64, top_alloc, top_files, top_folders)
+            let _ = upd_sink.try_send(ScanUpdate.Progress {
+                scan_id: scan_id,
+                root_path: norm_root.clone(),
+                files: live_files,
+                folders: live_folders,
+                allocated: live_alloc,
+                size: live_size,
+                errors: tree.errors.len(),
+                current_path: norm_root.clone(),
+                elapsed_ms: now_ms,
+                top_preview: move preview,
+            })
+        }
+
+        if stopped { break }
+    }
+
+    // Bottom-up post-order aggregation (guaranteed child-before-parent, zero recursion)
+    let p_idx = post_order.len()
+    while p_idx > 0u64 {
+        p_idx -= 1u64
+        let dir_id = post_order[p_idx]
+        let total_size = tree.nodes[dir_id].size
+        let total_alloc = tree.nodes[dir_id].allocated
+        let total_opt = tree.nodes[dir_id].optical_size
+        let total_files = tree.nodes[dir_id].file_count
+        let total_folders: u64 = 0u64
+        let max_mod = tree.nodes[dir_id].modified_sec
+
+        let subs = tree.nodes[dir_id].subdirs.clone()
+        for si in 0..subs.len() {
+            let cid = subs[si]
+            let cn = tree.nodes[cid]
+            total_size += cn.size
+            total_alloc += cn.allocated
+            total_opt += cn.optical_size
+            total_files += cn.file_count
+            total_folders += 1u64 + cn.folder_count
+            if cn.modified_sec > max_mod { max_mod = cn.modified_sec }
+        }
+        let dfiles = tree.nodes[dir_id].direct_files.clone()
+        sort_ids_desc(mut subs, tree.nodes)
+        sort_ids_desc(mut dfiles, tree.nodes)
+
+        tree.nodes[dir_id].size = total_size
+        tree.nodes[dir_id].allocated = total_alloc
+        tree.nodes[dir_id].optical_size = total_opt
+        tree.nodes[dir_id].file_count = total_files
+        tree.nodes[dir_id].folder_count = total_folders
+        tree.nodes[dir_id].modified_sec = max_mod
+        tree.nodes[dir_id].subdirs = move subs
+        tree.nodes[dir_id].direct_files = move dfiles
+    }
+
+    tree.elapsed_ms = timer.elapsed_ms()
+    tree.complete = !stopped
+    tree.stopped = stopped
+    tree
+}
+
+priv fn sort_ids_desc(mut ids: Vec<u64>, nodes: Vec<FsNode>) {
+    let n = ids.len()
+    if n <= 1u64 { return }
+    // Insertion / shell sort — clean and zero-allocation
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let key = ids[i]
+            let kv = nodes[key].allocated
+            let j = i
+            while j >= gap && nodes[ids[j - gap]].allocated < kv {
+                ids[j] = ids[j - gap]
+                j -= gap
+            }
+            ids[j] = key
+        }
+        gap /= 2u64
+    }
+}

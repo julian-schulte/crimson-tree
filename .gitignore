@@ -1,16 +1,16 @@
-# Rust / Cargo build outputs
+# Blood build outputs & local caches
 /target/
 target/
-**/*.rs.bk
-*.pdb
-*.d
-*.rlib
-*.rmeta
+.blood/
 *.exe
 *.dll
 *.so
 *.dylib
+*.pdb
+*.obj
+*.o
 *.res
+*.ir
 
 # Captured screenshots & local verification/builder artifacts
 /shots/
