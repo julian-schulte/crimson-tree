@@ -8,6 +8,7 @@
         windows: Link {
             c_sources: ["native/win_icon.c"]
             libs: ["user32", "shell32", "advapi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
 }

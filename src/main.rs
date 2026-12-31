@@ -1,7 +1,14 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn resolve_blood_binary() -> PathBuf {
     let staged = PathBuf::from(env!("CRIMSON_BLOOD_BIN"));
@@ -94,7 +101,8 @@ fn launch_elevated(blood_bin: &PathBuf, args: &[OsString]) -> ExitCode {
     };
     let enc = ps_encode_utf16le_b64(&script);
     match Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &enc])
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &enc])
         .status()
     {
         Ok(st) => match st.code() {
@@ -111,11 +119,12 @@ fn launch_elevated(blood_bin: &PathBuf, args: &[OsString]) -> ExitCode {
 fn main() -> ExitCode {
     let blood_bin = resolve_blood_binary();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    match Command::new(&blood_bin)
-        .env("CRIMSON_APP_DIR", env!("CARGO_MANIFEST_DIR"))
-        .args(&args)
-        .status()
-    {
+    let mut cmd = Command::new(&blood_bin);
+    cmd.env("CRIMSON_APP_DIR", env!("CARGO_MANIFEST_DIR"))
+        .args(&args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    match cmd.status() {
         Ok(st) => match st.code() {
             Some(code) => ExitCode::from((code & 0xFF) as u8),
             None => ExitCode::FAILURE,

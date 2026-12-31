@@ -51,6 +51,8 @@ priv fn run_ps(script: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.command("powershell.exe")
     cmd.args.push("-NoProfile")
     cmd.args.push("-NonInteractive")
+    cmd.args.push("-WindowStyle")
+    cmd.args.push("Hidden")
     cmd.args.push("-ExecutionPolicy")
     cmd.args.push("Bypass")
     cmd.args.push("-EncodedCommand")
