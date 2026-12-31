@@ -1,0 +1,18 @@
+{
+  "schema": "i18next-v4",
+  "defaultNS": "translation",
+  "fallbackLng": "en",
+  "supportedLngs": ["en", "de"],
+  "keySeparator": ".",
+  "nsSeparator": ":",
+  "interpolation": {
+    "prefix": "{{",
+    "suffix": "}}",
+    "escapeValue": false
+  },
+  "pluralSeparator": "_",
+  "resources": {
+    "en": "locales/en/translation.json",
+    "de": "locales/de/translation.json"
+  }
+}

@@ -1,0 +1,67 @@
+# Rust / Cargo build outputs
+/target/
+target/
+**/*.rs.bk
+*.pdb
+*.d
+*.rlib
+*.rmeta
+*.exe
+*.dll
+*.so
+*.dylib
+*.res
+
+# Captured screenshots & local verification/builder artifacts
+/shots/
+shots/
+checks/
+MECHANICS.md
+mechanics.json
+*.tmp
+*.bak
+
+# Secrets, credentials, keys, tokens (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.secret
+*.token
+*credentials*.json
+*secrets*.json
+*secrets*.yaml
+*secrets*.yml
+id_rsa
+id_ed25519
+*.kdbx
+.npmrc
+.pypirc
+
+# Logs & crash dumps
+*.log
+*.dmp
+*.mdmp
+*.stackdump
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Exported user scan reports (may contain personal file paths)
+*.crimson-report.html
+*.crimson-report.csv
+*.crimson-report.json
