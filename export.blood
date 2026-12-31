@@ -32,6 +32,14 @@ pub fn escape_html(raw: str) -> str {
     s4.replace("'", "&#39;")
 }
 
+/// Sanitizes Markdown table cells by stripping line breaks and escaping pipes/backticks.
+pub fn sanitize_markdown_cell(raw: str) -> str {
+    raw.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", "\\|")
+        .replace("`", "\\`")
+}
+
 pub fn export_csv(path: str, tree: ScanTree, metrics: Vec<NodeMetrics>) -> Result<(), str> needs { std.sys.Fs } {
     let out = std.bytes.Bytes.with_capacity(8192u64)
     out.push_str("Type,Level,Name,SizeBytes,AllocatedBytes,Files,Folders,Modified,Attributes,FullPath\n")
@@ -113,21 +121,33 @@ pub fn export_markdown(
     decimals: u64,
 ) -> Result<(), str> needs { std.sys.Fs } {
     let total: u64 = if tree.root_id is .Some(r) && r < metrics.len() { metrics[r].allocated } else { 0u64 }
-    let safe_root = tree.root_path.replace("`", "\\`").replace("\r", " ").replace("\n", " ")
+    let safe_root = sanitize_markdown_cell(tree.root_path)
     let out = std.bytes.Bytes.with_capacity(8192u64)
     out.push_str("# CrimsonTree Disk Report\n\n- **Root:** `${safe_root}`\n- **Allocated:** ${format_size(total, unit, decimals)}\n- **Files:** ${format_count(tree.total_files())}\n- **Folders:** ${format_count(tree.total_folders())}\n\n| Folder | Allocated | Size | % | Files | Modified |\n|---|---:|---:|---:|---:|---|\n")
 
     let emitted: u64 = 0u64
+    let omitted_rows: u64 = 0u64
+    let omitted_depth: u64 = 0u64
     for i in 0..tree.nodes.len() {
-        if emitted >= 200u64 { break }
         if i >= metrics.len() || !metrics[i].visible { continue }
         let n = tree.nodes[i]
-        if !n.is_dir || n.depth > 2u32 { continue }
+        if !n.is_dir { continue }
+        if n.depth > 2u32 {
+            omitted_depth += 1u64
+            continue
+        }
+        if emitted >= 200u64 {
+            omitted_rows += 1u64
+            continue
+        }
         let m = metrics[i]
         let pct = if total > 0u64 { (m.allocated.to_f64() / total.to_f64()) * 100.0 } else { 0.0 }
-        let safe_name = n.name.replace("|", "\\|")
+        let safe_name = sanitize_markdown_cell(n.name)
         out.push_str("| ${safe_name} | ${format_size(m.allocated, unit, decimals)} | ${format_size(m.size, unit, decimals)} | ${format_percent(pct)} | ${format_count(m.file_count)} | ${format_date_from_epoch(n.modified_sec)} |\n")
         emitted += 1u64
+    }
+    if omitted_rows > 0u64 || omitted_depth > 0u64 {
+        out.push_str("\n> **Note (Truncated):** Showing up to 200 folders within depth <= 2 (${format_count(omitted_rows)} additional folders exceeded the row limit, ${format_count(omitted_depth)} deeper folders omitted). Export as CSV or JSON for the complete tree.\n")
     }
     try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
         std.sys.IoError { .. } => return .Err("Failed to write Markdown file")
@@ -146,14 +166,23 @@ pub fn export_html(
     let out = std.bytes.Bytes.with_capacity(16384u64)
     let root_esc = escape_html(tree.root_path)
     let total_esc = escape_html(format_size(total, unit, decimals))
-    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n<title>CrimsonTree Report — ${root_esc}</title>\n<style>\nbody { background:#0A0A0A; color:#E3E1DD; font-family:-apple-system,Segoe UI,sans-serif; margin:32px; }\nh1 { color:#DC1F3A; margin:0 0 6px; letter-spacing:-0.02em; }\n.meta { color:#8A8A8A; margin-bottom:24px; font-size:13px; font-family:monospace; }\ntable { width:100%; border-collapse:collapse; background:#0F0F0F; border:1px solid #23211E; }\nth,td { padding:8px 12px; border-bottom:1px solid #1E1C1A; text-align:left; font-size:13px; }\nth { background:#141414; color:#A2A2A2; font-weight:600; font-family:monospace; }\n.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; font-family:monospace; }\n.bar { position:relative; background:#1A1918; height:16px; border-radius:2px; min-width:90px; overflow:hidden; }\n.bar span { position:absolute; left:0; top:0; bottom:0; background:#DC1F3A; }\n.bar em { position:relative; font-style:normal; font-size:11px; padding-right:6px; line-height:16px; }\n</style>\n</head>\n<body>\n<h1>CRIMSONTREE REPORT</h1>\n<div class=\"meta\">${root_esc} &middot; Allocated: ${total_esc} &middot; ${format_count(tree.total_files())} files &middot; ${format_count(tree.total_folders())} folders</div>\n<table>\n<thead><tr><th>Path</th><th class=\"num\">Allocated</th><th class=\"num\">Size</th><th class=\"num\">Share</th><th class=\"num\">Files</th><th>Modified</th></tr></thead>\n<tbody>\n")
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n<title>CrimsonTree Report — ${root_esc}</title>\n<style>\nbody { background:#0A0A0A; color:#E3E1DD; font-family:-apple-system,Segoe UI,sans-serif; margin:32px; }\nh1 { color:#DC1F3A; margin:0 0 6px; letter-spacing:-0.02em; }\n.meta { color:#8A8A8A; margin-bottom:24px; font-size:13px; font-family:monospace; }\n.notice { margin-top:16px; padding:12px 16px; background:#141414; border-left:3px solid #C41832; color:#C2C2C2; font-size:13px; }\ntable { width:100%; border-collapse:collapse; background:#0F0F0F; border:1px solid #23211E; }\nth,td { padding:8px 12px; border-bottom:1px solid #1E1C1A; text-align:left; font-size:13px; }\nth { background:#141414; color:#A2A2A2; font-weight:600; font-family:monospace; }\n.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; font-family:monospace; }\n.bar { position:relative; background:#1A1918; height:16px; border-radius:2px; min-width:90px; overflow:hidden; }\n.bar span { position:absolute; left:0; top:0; bottom:0; background:#DC1F3A; }\n.bar em { position:relative; font-style:normal; font-size:11px; padding-right:6px; line-height:16px; }\n</style>\n</head>\n<body>\n<h1>CRIMSONTREE REPORT</h1>\n<div class=\"meta\">${root_esc} &middot; Allocated: ${total_esc} &middot; ${format_count(tree.total_files())} files &middot; ${format_count(tree.total_folders())} folders</div>\n<table>\n<thead><tr><th>Path</th><th class=\"num\">Allocated</th><th class=\"num\">Size</th><th class=\"num\">Share</th><th class=\"num\">Files</th><th>Modified</th></tr></thead>\n<tbody>\n")
 
     let emitted: u64 = 0u64
+    let omitted_rows: u64 = 0u64
+    let omitted_depth: u64 = 0u64
     for i in 0..tree.nodes.len() {
-        if emitted >= 300u64 { break }
         if i >= metrics.len() || !metrics[i].visible { continue }
         let n = tree.nodes[i]
-        if !n.is_dir || n.depth > 3u32 { continue }
+        if !n.is_dir { continue }
+        if n.depth > 3u32 {
+            omitted_depth += 1u64
+            continue
+        }
+        if emitted >= 300u64 {
+            omitted_rows += 1u64
+            continue
+        }
         let m = metrics[i]
         let pct = if total > 0u64 { (m.allocated.to_f64() / total.to_f64()) * 100.0 } else { 0.0 }
         let pct_str = format_fixed(pct, 1u64)
@@ -161,9 +190,50 @@ pub fn export_html(
         emitted += 1u64
     }
 
-    out.push_str("</tbody>\n</table>\n</body>\n</html>\n")
+    out.push_str("</tbody>\n</table>\n")
+    if omitted_rows > 0u64 || omitted_depth > 0u64 {
+        out.push_str("<div class=\"notice\"><strong>Truncated Report:</strong> Showing up to 300 folders within depth &le; 3 (${format_count(omitted_rows)} additional folders exceeded the row limit, ${format_count(omitted_depth)} deeper folders omitted). Export CSV or JSON for the full dataset.</div>\n")
+    }
+    out.push_str("</body>\n</html>\n")
     try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
         std.sys.IoError { .. } => return .Err("Failed to write HTML file")
+    }
+    .Ok(())
+}
+
+pub fn export_duplicates_csv(path: str, groups: Vec<DuplicateGroup>) -> Result<(), str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("GroupIndex,SHA256,FileSizeBytes,Copies,WastedBytes,FilePath\n")
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let copies = g.paths.len()
+        let wasted = g.wasted_bytes()
+        for pi in 0..copies {
+            out.push_str("${gi + 1u64},${escape_csv_cell(g.sha256_short)},${g.file_size},${copies},${wasted},${escape_csv_cell(g.paths[pi])}\n")
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to write duplicates CSV file")
+    }
+    .Ok(())
+}
+
+pub fn export_duplicates_json(path: str, groups: Vec<DuplicateGroup>) -> Result<(), str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("[\n")
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        if gi > 0u64 { out.push_str(",\n") }
+        out.push_str("  {\"sha256\":${json_quote(g.sha256_short)},\"size_bytes\":${g.file_size},\"wasted_bytes\":${g.wasted_bytes()},\"paths\":[")
+        for pi in 0..g.paths.len() {
+            if pi > 0u64 { out.push_str(",") }
+            out.push_str(json_quote(g.paths[pi]))
+        }
+        out.push_str("]}")
+    }
+    out.push_str("\n]\n")
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to write duplicates JSON file")
     }
     .Ok(())
 }

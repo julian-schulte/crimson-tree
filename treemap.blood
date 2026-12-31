@@ -73,7 +73,7 @@ pub fn compute_treemap_tiles(
 
     let root_items = build_children_items(tree, metrics, focus_node, 0u32, mode, opts.show_single_files)
     if opts.show_free_space && tree.drive_free > 0u64 && tree.root_id == .Some(focus_node) {
-        let fl = i18n.tf1("treemap.freeSpaceTile", "size", format_size(tree.drive_free, unit, decimals))
+        let fl = i18n.tf1("treemap.freeSpaceTile", "size", format_size_loc(tree.drive_free, unit, decimals, i18n.locale))
         root_items.push(TileItem {
             node_id: .None,
             label: move fl,

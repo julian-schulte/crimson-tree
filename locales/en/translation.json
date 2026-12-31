@@ -2,13 +2,13 @@
   "app": {
     "name": "CrimsonTree",
     "tagline": "Disk Space Analyzer",
-    "version": "v0.1.0"
+    "version": "v0.2.0"
   },
   "nav": {
     "back": "Back",
     "forward": "Forward",
     "parent": "Up (Alt+Up)",
-    "atRoot": "Already at drive root",
+    "atRoot": "Already at drive root — select another drive on the left",
     "scan": "Scan Folder",
     "stop": "Stop Scan",
     "refresh": "Refresh (F5)",
@@ -57,7 +57,7 @@
     "collapse": "Collapse All"
   },
   "search": {
-    "placeholder": "Search folders & files... (Ctrl+F)",
+    "placeholder": "Search... (Ctrl+F)",
     "clear": "Clear Search",
     "noMatches": "No folders or files match \"{{query}}\".",
     "matches_one": "{{count}} match",
@@ -69,6 +69,12 @@
     "freeOf": "{{free}} free / {{total}}",
     "recent": "Recent",
     "noRecent": "No recent scans"
+  },
+  "explorer": {
+    "loadMore": "Load {{count}} more rows ({{remaining}} remaining)",
+    "emptyNoScan": "No folder scanned yet. Pick a folder or drop one into this window to inspect disk usage.",
+    "emptyFiltered": "Every folder and file is hidden by your active filter.",
+    "resetFilter": "Reset Filters"
   },
   "columns": {
     "name": "Name",
@@ -96,8 +102,8 @@
     "title": "Storage Map",
     "show": "Map",
     "details": "Details",
-    "dockRight": "Right",
-    "dockBottom": "Bottom",
+    "dockRight": "Dock Right",
+    "dockBottom": "Dock Bottom",
     "lod": "Depth",
     "singleFiles": "Files",
     "cushion3d": "3D Cushion",
@@ -107,8 +113,9 @@
     "freeSpace": "Free Space",
     "freeSpaceTile": "Free Space ({{size}})",
     "zoomOut": "Zoom Out",
+    "hoverHint": "Click: Select · Double-click: Zoom",
     "empty": "Select a folder or drive to inspect.",
-    "catBinaries": "Binaries",
+    "catBinaries": "Apps",
     "catMedia": "Media",
     "catImages": "Images",
     "catArchives": "Archives",
@@ -138,7 +145,8 @@
       "exactExclude": "Not Exact"
     },
     "patternHint": "e.g. *.log or *node_modules*",
-    "invalidRegex": "Invalid regex"
+    "invalidRegex": "Invalid regex pattern",
+    "tooLong": "Pattern exceeds 256 characters"
   },
   "settings": {
     "title": "Settings",
@@ -146,7 +154,7 @@
     "displaySection": "Display & Scanning",
     "systemSection": "System & Export",
     "advancedMode": "Advanced Mode",
-    "advancedHint": "Show power toolbars, all 18 columns, filters, duplicates, storage age, and treemap controls.",
+    "advancedHint": "Show power toolbars, extended columns, filters, duplicates, storage age, and treemap controls.",
     "language": "Language",
     "languageAuto": "Auto ({{lang}})"
   },
@@ -176,8 +184,8 @@
     "continueLimited": "Continue Anyway",
     "viewErrors": "View Errors",
     "dontAskSession": "Don't prompt again this session",
-    "preScanTitle": "Scan as Administrator?",
-    "preScanBody": "Protected folders in {{path}} may be skipped without Admin rights. Restart as Admin?",
+    "preScanTitle": "Scan System Location as Administrator?",
+    "preScanBody": "{{path}} contains protected Windows folders that will be skipped without Admin rights. Restart as Administrator?",
     "alwaysAdmin": "Always run as Administrator",
     "alwaysAdminHint": "Automatically launch CrimsonTree with Administrator privileges on startup.",
     "scanWithoutAdmin": "Scan Without Admin"
@@ -194,16 +202,24 @@
   "dialogs": {
     "confirmRecycleTitle": "Move to Recycle Bin",
     "confirmRecycleBody": "Move \"{{name}}\" ({{size}}) to the Recycle Bin?",
+    "confirmRecycleFolder": "Move folder \"{{name}}\" ({{size}}) to the Recycle Bin?",
+    "confirmRecycleFile": "Move file \"{{name}}\" ({{size}}) to the Recycle Bin?",
     "newFolderTitle": "Create Folder",
     "newFolderPrompt": "Folder name inside {{parent}}:",
+    "newFolderEmpty": "Enter a folder name before creating it.",
+    "newFolderTooLong": "Folder name is too long (maximum 128 characters).",
     "newFolderInvalid": "Use a plain folder name without / \\ : * ? \" < > | or reserved Windows names.",
-    "confirm": "Move to Trash",
+    "newFolderExists": "A folder named \"{{name}}\" already exists here. Choose a different name.",
+    "newFolderDenied": "Access denied — restart as Administrator or choose another parent folder.",
+    "newFolderFailed": "Could not create folder — check permissions and available disk space.",
+    "confirm": "Move to Recycle Bin",
     "cancel": "Cancel",
     "close": "Close",
     "create": "Create Folder",
     "errorsTitle": "Scan Warnings & Errors",
     "noErrors": "No access errors recorded.",
-    "aboutBody": "Fast local disk space analyzer in Blood. Multi-threaded scanning, squarified storage map, and zero telemetry.",
+    "droppedErrorsNote": "+ {{count}} more errors were omitted after the 5,000-entry log cap.",
+    "aboutBody": "Native Blood GPU analyzer · Local-only & zero telemetry.",
     "adminNote": "Restart as Administrator to read protected system folders."
   },
   "export": {
@@ -212,21 +228,28 @@
     "html": "Export HTML Report",
     "markdown": "Export Markdown",
     "saved": "Exported to {{path}}",
-    "failed": "Export failed: {{error}}"
+    "failed": "Export failed — check write permissions for the chosen folder."
   },
   "analytics": {
     "topFilesTitle": "Largest Files",
-    "topFilesEmpty": "No files scanned yet.",
+    "topFilesEmpty": "No files scanned yet. Choose a folder to find your largest files.",
     "fileTypesTitle": "Storage by File Type",
+    "fileTypesEmpty": "No files scanned yet. Choose a folder to inspect storage by file type.",
     "fileTypesOther": "(no ext)",
     "filesUnit": "{{count}} files",
     "duplicatesTitle": "Duplicate Files (SHA-256)",
     "duplicatesRun": "Find Duplicates",
+    "duplicatesStop": "Stop Search",
     "duplicatesScanning": "Hashing candidates...",
+    "duplicatesProgress": "Hashing {{done}} / {{total}} candidates · {{groups}} groups found...",
     "duplicatesSummary": "{{groups}} groups · {{wasted}} reclaimable",
-    "duplicatesEmpty": "Run duplicate scan to detect identical files by SHA-256.",
-    "duplicatesNone": "No duplicate files found.",
+    "duplicatesEmpty": "Run duplicate scan to detect identical files by streaming SHA-256.",
+    "duplicatesNone": "No duplicate files found in this location.",
+    "duplicatesLoadMore": "Show +{{count}} more groups ({{remaining}} remaining)",
+    "exportCsv": "Export CSV",
+    "exportJson": "Export JSON",
     "ageTitle": "Storage by Last Modified Age",
+    "ageEmpty": "No files scanned yet. Choose a folder to inspect storage age.",
     "ageWeek": "< 7 Days",
     "ageMonth": "7 – 30 Days",
     "ageQuarter": "1 – 6 Months",
@@ -246,7 +269,10 @@
     "errors_other": "{{count}} errors",
     "copied": "Path copied",
     "recycled": "Moved to Recycle Bin",
-    "folderCreated": "Folder created"
+    "recycleFailed": "Move to Recycle Bin failed — check whether the file is open in another app.",
+    "folderCreated": "Folder created",
+    "droppedFolder": "Scanning dropped folder: {{path}}",
+    "duplicatesCancelled": "Duplicate search stopped."
   },
   "virtual": {
     "filesGroup_one": "[{{count}} File]",

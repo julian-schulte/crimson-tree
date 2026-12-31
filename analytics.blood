@@ -2,6 +2,7 @@ namespace crimson_tree
 
 pub const TOP_FILES_LIMIT: u64 = 100u64
 pub const HEAD_HASH_BYTES: u64 = 65536u64
+pub const HASH_CHUNK_BYTES: u64 = 262144u64
 
 pub struct TopFileEntry {
     pub node_id: u64
@@ -78,13 +79,36 @@ pub struct DuplicateReport {
     pub total_wasted: u64
 }
 
+pub struct DupCandidate {
+    pub path: str
+    pub size: u64
+}
+
+pub struct DupRequest {
+    pub job_id: u64
+    pub candidates: Vec<DupCandidate>
+}
+
+pub enum DupUpdate {
+    Progress {
+        job_id: u64
+        processed: u64
+        total: u64
+        groups_found: u64
+    }
+    Complete {
+        job_id: u64
+        report: DuplicateReport
+        cancelled: bool
+    }
+}
+
 pub fn compute_analytics(
     tree: ScanTree,
     metrics: Vec<NodeMetrics>,
     use_allocated: bool,
     now_sec: i64,
 ) -> TreeAnalytics {
-    // Bounded Top-100 buffer avoids cloning/sorting hundreds of thousands of files on full-drive scans
     let top_ids: Vec<u64> = []
     let top_vals: Vec<u64> = []
     let min_top_val: u64 = 0u64
@@ -130,7 +154,6 @@ pub fn compute_analytics(
         age_counts[bi] += 1u64
 
         if top_ids.len() < TOP_FILES_LIMIT || val > min_top_val {
-            // Insert into sorted descending top_ids/top_vals (max 100 elements)
             top_ids.push(i)
             top_vals.push(val)
             let j = top_ids.len() - 1u64
@@ -235,41 +258,180 @@ priv fn sort_file_types(mut stats: Vec<FileTypeStat>) {
     }
 }
 
-/// Pure-Blood SHA-256 duplicate finder (size-bucketed -> 64 KB head hash -> full SHA-256 verification).
-pub fn find_duplicates(tree: ScanTree, metrics: Vec<NodeMetrics>) -> DuplicateReport needs { std.sys.Fs } {
-    let buckets: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+/// Reads up to `max_bytes` from the start of a regular file (no symlink follow) and returns its SHA-256 hex digest.
+priv fn head_sha256_file(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let os_p = std.path.OsPath.from_str(path)
+    let fd = try { std.sys.Fs.open_os(os_p, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(max_bytes)
+    let n = try { std.sys.Fs.read_at(fd, 0u64, max_bytes, mut buf)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if n == 0u64 { return .None }
+    let digest = std.crypto.sha256(buf.view_of())
+    .Some(std.enc.hex_str(digest))
+}
+
+/// Streams a file in bounded chunks (`chunk_size` bytes) into SHA-256 without loading the file into RAM.
+/// Supports arbitrarily large files (> 64 MB, multi-GB) and cooperative cancellation.
+pub fn stream_sha256_file_chunked(
+    path: str,
+    chunk_size: u64,
+    active_gen: std.sync.Atomic<u64>,
+    expected_gen: u64,
+    check_cancel: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let cs = if chunk_size < 4096u64 { 4096u64 } else { chunk_size }
+    let os_p = std.path.OsPath.from_str(path)
+    let fd = try { std.sys.Fs.open_os(os_p, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let hasher = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(cs)
+    let offset: u64 = 0u64
+    loop {
+        if check_cancel && active_gen.load(.Relaxed) != expected_gen {
+            hasher.wipe()
+            return .None
+        }
+        buf.clear()
+        let n = try { std.sys.Fs.read_at(fd, offset, cs, mut buf)? } catch {
+            std.sys.IoError { .. } => {
+                hasher.wipe()
+                return .None
+            }
+        }
+        if n == 0u64 { break }
+        hasher.update(buf.view_of())
+        offset += n
+    }
+    let digest = hasher.finish()
+    .Some(std.enc.hex_str(digest))
+}
+
+/// Collects non-empty visible files as candidates for background duplicate hashing.
+pub fn collect_dup_candidates(tree: ScanTree, metrics: Vec<NodeMetrics>) -> Vec<DupCandidate> {
+    let out: Vec<DupCandidate> = []
     for i in 0..tree.nodes.len() {
         let node = tree.nodes[i]
         if node.is_dir || node.size == 0u64 { continue }
         if i < metrics.len() && !metrics[i].visible { continue }
-        let list = buckets.remove(node.size) ?? []
-        list.push(node.path.clone())
-        buckets.insert(node.size, move list)
+        out.push(DupCandidate { path: node.path.clone(), size: node.size })
+    }
+    out
+}
+
+priv fn sort_dup_groups_desc(mut groups: Vec<DuplicateGroup>) {
+    let n = groups.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let cw = groups[i].wasted_bytes()
+            let j = i
+            while j >= gap && groups[j - gap].wasted_bytes() < cw {
+                let tmp = DuplicateGroup {
+                    sha256_short: groups[j].sha256_short.clone(),
+                    file_size: groups[j].file_size,
+                    paths: groups[j].paths.clone(),
+                }
+                groups[j] = DuplicateGroup {
+                    sha256_short: groups[j - gap].sha256_short.clone(),
+                    file_size: groups[j - gap].file_size,
+                    paths: groups[j - gap].paths.clone(),
+                }
+                groups[j - gap] = move tmp
+                j -= gap
+            }
+        }
+        gap /= 2u64
+    }
+}
+
+priv fn find_duplicates_core(
+    candidates: Vec<DupCandidate>,
+    job_id: u64,
+    active_gen: std.sync.Atomic<u64>,
+    upd_sink: std.sync.Sink<DupUpdate>,
+    emit_progress: bool,
+) -> (DuplicateReport, bool) needs { std.sys.Fs } {
+    let buckets: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+    for c in candidates {
+        if c.size == 0u64 { continue }
+        let list = buckets.remove(c.size) ?? []
+        list.push(c.path.clone())
+        buckets.insert(c.size, move list)
+    }
+
+    // Count total candidate files inside size-colliding buckets for accurate progress
+    let keys = buckets.keys_view()
+    let total_to_hash: u64 = 0u64
+    for ki in 0..keys.len {
+        let size = keys[ki]
+        if buckets.get_view(size) is .Some(ps) {
+            if ps.len() >= 2u64 {
+                total_to_hash += ps.len()
+            }
+        }
     }
 
     let groups: Vec<DuplicateGroup> = []
-    let keys = buckets.keys_view()
+    let processed: u64 = 0u64
+    let cancelled = false
+
+    if emit_progress {
+        let _ = upd_sink.try_send(DupUpdate.Progress {
+            job_id: job_id,
+            processed: 0u64,
+            total: total_to_hash,
+            groups_found: 0u64,
+        })
+    }
+
     for ki in 0..keys.len {
+        if emit_progress && active_gen.load(.Relaxed) != job_id {
+            cancelled = true
+            break
+        }
         let size = keys[ki]
         let .Some(paths) = buckets.get_view(size) else { continue }
         if paths.len() < 2u64 { continue }
 
-        // Stage 1: 64 KB head SHA-256
+        // Stage 1: 64 KB head SHA-256 (reads first 64 KB cleanly for any file size, no symlink follow)
         let head_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
         for pi in 0..paths.len() {
-            let p = paths[pi].clone()
-            let head_bytes = try { std.sys.Fs.read_regular_bounded_nofollow(p, HEAD_HASH_BYTES)? } catch {
-                std.sys.IoError { .. } => continue
+            if emit_progress && active_gen.load(.Relaxed) != job_id {
+                cancelled = true
+                break
             }
-            let digest = std.crypto.sha256(head_bytes.view_of())
-            let hex = std.enc.hex_str(digest)
+            let p = paths[pi].clone()
+            let hex_opt = head_sha256_file(p, HEAD_HASH_BYTES)
+            processed += 1u64
+            let .Some(hex) = hex_opt else { continue }
             let hlist = head_map.remove(hex) ?? []
             hlist.push(p.clone())
             head_map.insert(move hex, move hlist)
+            if emit_progress && (processed & 7u64) == 0u64 {
+                let _ = upd_sink.try_send(DupUpdate.Progress {
+                    job_id: job_id,
+                    processed: processed,
+                    total: total_to_hash,
+                    groups_found: groups.len(),
+                })
+            }
         }
+        if cancelled { break }
 
         let hkeys = head_map.keys_view()
         for hi in 0..hkeys.len {
+            if emit_progress && active_gen.load(.Relaxed) != job_id {
+                cancelled = true
+                break
+            }
             let hhex = hkeys[hi]
             let .Some(hpaths) = head_map.get_view(hhex) else { continue }
             if hpaths.len() < 2u64 { continue }
@@ -282,20 +444,22 @@ pub fn find_duplicates(tree: ScanTree, metrics: Vec<NodeMetrics>) -> DuplicateRe
                     file_size: size,
                     paths: move copy_paths,
                 })
-            } else if size <= 67108864u64 {
-                // Stage 2: full SHA-256 verification (bounded at 64 MB for responsiveness)
+            } else {
+                // Stage 2: Streaming chunked full SHA-256 verification (no 64 MB cap, constant 256 KiB RAM)
                 let full_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
                 for idx in 0..hpaths.len() {
-                    let fp = hpaths[idx].clone()
-                    let full_bytes = try { std.sys.Fs.read_regular_bounded_nofollow(fp, size)? } catch {
-                        std.sys.IoError { .. } => continue
+                    if emit_progress && active_gen.load(.Relaxed) != job_id {
+                        cancelled = true
+                        break
                     }
-                    let fdigest = std.crypto.sha256(full_bytes.view_of())
-                    let fhex = std.enc.hex_str(fdigest)
+                    let fp = hpaths[idx].clone()
+                    let fhex_opt = stream_sha256_file_chunked(fp, HASH_CHUNK_BYTES, active_gen, job_id, emit_progress)
+                    let .Some(fhex) = fhex_opt else { continue }
                     let flist = full_map.remove(fhex) ?? []
                     flist.push(fp.clone())
                     full_map.insert(move fhex, move flist)
                 }
+                if cancelled { break }
                 let fkeys = full_map.keys_view()
                 for fi in 0..fkeys.len {
                     let fhex = fkeys[fi]
@@ -312,11 +476,46 @@ pub fn find_duplicates(tree: ScanTree, metrics: Vec<NodeMetrics>) -> DuplicateRe
                 }
             }
         }
+        if cancelled { break }
     }
 
+    sort_dup_groups_desc(mut groups)
     let total_wasted: u64 = 0u64
     for g in groups {
         total_wasted += g.wasted_bytes()
     }
-    DuplicateReport { groups: move groups, total_wasted: total_wasted }
+    (DuplicateReport { groups: move groups, total_wasted: total_wasted }, cancelled)
+}
+
+/// Dedicated background worker servicing duplicate scans off the UI thread.
+pub fn dup_worker(
+    req_ch: std.sync.Channel<DupRequest>,
+    upd_sink: std.sync.Sink<DupUpdate>,
+    active_gen: std.sync.Atomic<u64>,
+) needs { std.sys.Fs } {
+    loop {
+        let req = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        if active_gen.load(.Relaxed) != req.job_id { continue }
+        let (report, cancelled) = find_duplicates_core(req.candidates, req.job_id, active_gen, upd_sink, true)
+        let _ = upd_sink.try_send(DupUpdate.Complete {
+            job_id: req.job_id,
+            report: move report,
+            cancelled: cancelled,
+        })
+    }
+}
+
+/// Synchronous streaming SHA-256 duplicate finder (used by tests & CLI).
+pub fn find_duplicates(tree: ScanTree, metrics: Vec<NodeMetrics>) -> DuplicateReport needs { std.sys.Fs } {
+    let cands = collect_dup_candidates(tree, metrics)
+    let dummy_gen = std.sync.Atomic.new<u64>(1u64)
+    let dummy_ch = std.sync.Channel.new<DupUpdate>(1u64)
+    let dummy_sink = dummy_ch.sink()
+    let (report, _) = find_duplicates_core(cands, 1u64, dummy_gen, dummy_sink, false)
+    std.sync.Sink.release(move dummy_sink)
+    std.sync.Channel.release(move dummy_ch)
+    let _ = std.sync.Atomic.into_inner(move dummy_gen)
+    report
 }

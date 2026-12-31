@@ -11,7 +11,7 @@ fn main() {
 
     let payload_zip = app_dir
         .join("dist")
-        .join("CrimsonTree-0.1.0-Portable-win64.zip");
+        .join("CrimsonTree-0.2.0-Portable-win64.zip");
     println!("cargo:rerun-if-changed={}", payload_zip.display());
     println!("cargo:rustc-env=CRIMSON_PAYLOAD_ZIP={}", payload_zip.display());
 
@@ -36,8 +36,8 @@ fn embed_setup_icon(app_dir: &Path) {
         r#"1 ICON "{icon_escaped}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -46,12 +46,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Julian Schulte"
-      VALUE "FileDescription", "CrimsonTree v0.1.0 Setup"
-      VALUE "FileVersion", "0.1.0.0"
+      VALUE "FileDescription", "CrimsonTree v0.2.0 Setup"
+      VALUE "FileVersion", "0.2.0.0"
       VALUE "InternalName", "CrimsonTree-Setup"
-      VALUE "OriginalFilename", "CrimsonTree-0.1.0-Setup.exe"
+      VALUE "OriginalFilename", "CrimsonTree-0.2.0-Setup.exe"
       VALUE "ProductName", "CrimsonTree"
-      VALUE "ProductVersion", "0.1.0"
+      VALUE "ProductVersion", "0.2.0"
     END
   END
   BLOCK "VarFileInfo"

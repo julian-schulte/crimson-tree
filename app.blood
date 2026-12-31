@@ -16,6 +16,7 @@ pub enum Msg {
     StopScan
     RefreshScan
     NavigateParent
+    UpAtRootHint
     ToggleAdvanced
     ToggleTreemap
     ToggleTreemapDock
@@ -27,6 +28,9 @@ pub enum Msg {
     ToggleTreemapFreeSpace
     TreemapZoomOut
     TreemapZoomNode { id: u64 }
+    TreemapHover { idx: Option<u64>, x: f32, y: f32 }
+    TreemapLeave
+    TreemapTileClick { id: u64, is_dir: bool, double_click: bool }
     SetDisplayMode { mode: DisplayMode }
     CycleUnit
     ExpandLevel { level: u64 }
@@ -36,6 +40,7 @@ pub enum Msg {
     ToggleDir { id: u64 }
     ToggleFileGroup { parent_id: u64 }
     SelectNode { id: u64 }
+    LoadMoreRows
     OpenContextFor { id: u64 }
     CloseContext
     OpenExplorerPath { path: str, is_dir: bool }
@@ -70,6 +75,9 @@ pub enum Msg {
     CancelPreScanAdmin
     RestartAsAdmin
     RunDuplicates
+    StopDuplicates
+    LoadMoreDuplicates
+    ExportDuplicates { fmt: str }
     ExportReport { fmt: str }
     FocusSearch
     EscapePressed
@@ -87,11 +95,15 @@ pub struct FlatRow {
     pub name: str
     pub size: u64
     pub allocated: u64
+    pub optical_size: u64
     pub files: u64
     pub folders: u64
     pub modified_sec: i64
     pub is_compressed: bool
     pub extension: str
+    pub attr_string: str
+    pub file_type: str
+    pub path_len: u64
 }
 
 pub struct AppState {
@@ -103,6 +115,7 @@ pub struct AppState {
     pub advanced_mode: bool
     pub logo_img: ui.ImageId
     pub drives: Vec<DriveInfo>
+    pub recent_scans: Vec<str>
     pub tree: ScanTree
     pub metrics: Vec<NodeMetrics>
     pub excluded_count: u64
@@ -126,10 +139,16 @@ pub struct AppState {
     pub selected_node: Option<u64>
     pub context_node: Option<u64>
     pub treemap_focus: Option<u64>
+    pub treemap_hover_idx: Option<u64>
+    pub treemap_hover_x: f32
+    pub treemap_hover_y: f32
+    pub explorer_row_limit: u64
+    pub dup_group_limit: u64
 
     pub search_query: str
     pub filter_drawer_open: bool
     pub filter_pattern: str
+    pub filter_error: str
     pub hide_empty: bool
 
     pub admin_prompt_open: bool
@@ -144,7 +163,11 @@ pub struct AppState {
     pub new_folder_error: str
 
     pub toast_msg: str
+    pub toast_expires_ms: u64
+    pub clock_ms: u64
     pub screenshot_mode: bool
+    pub win_w: f32
+    pub win_h: f32
 
     // Non-blocking background scan state
     pub scanning: bool
@@ -159,6 +182,15 @@ pub struct AppState {
     pub scan_prog_elapsed_ms: u64
     pub scan_anim_ms: u64
     pub scan_preview: Vec<PreviewFolder>
+
+    // Non-blocking background duplicate worker state
+    pub dup_scanning: bool
+    pub dup_job_id: u64
+    pub pending_dup_req: Option<DupRequest>
+    pub dup_cancel_requested: bool
+    pub dup_prog_done: u64
+    pub dup_prog_total: u64
+    pub dup_prog_groups: u64
 }
 
 pub fn AppState.init(
@@ -166,23 +198,28 @@ pub fn AppState.init(
     exe_path: str,
     logo_img: ui.ImageId,
     screenshot_mode: bool,
-) -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, WinNative } {
+) -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, WinNative } {
     let detected = detect_system_locale()
     let base_dir = std.sys.Env.var("CRIMSON_APP_DIR") ?? (parent_dir_path(exe_path) ?? current_dir_str())
     let i18n = load_i18n(detected, base_dir)
     let is_admin = is_running_as_admin()
-    let always_admin = load_always_admin()
+    let saved = if screenshot_mode { AppSettings.defaults() } else { load_app_settings() }
+    let has_env_lang = (std.sys.Env.var("CRIMSON_LANG") ?? "").trim().len() > 0u64
+    if !has_env_lang {
+        i18n.set_preference(saved.language_preference)
+    }
     let drives = list_drives()
 
     let state = AppState {
         i18n: move i18n,
         exe_path: exe_path.clone(),
         is_admin: is_admin,
-        always_admin: always_admin,
+        always_admin: saved.always_admin,
         pre_scan_admin_path: .None,
-        advanced_mode: false,
+        advanced_mode: saved.advanced_mode,
         logo_img: logo_img,
         drives: move drives,
+        recent_scans: saved.recent_scans.clone(),
         tree: ScanTree.empty(initial_path),
         metrics: [],
         excluded_count: 0u64,
@@ -190,22 +227,28 @@ pub fn AppState.init(
         dup_report: .None,
         active_tab: .Explorer,
         display_mode: .Allocated,
-        size_unit: .Auto,
+        size_unit: saved.size_unit,
         decimals: 1u64,
         sort: SortState {},
-        treemap_opts: TreemapOptions {},
+        treemap_opts: saved.treemap_opts,
         show_size_bars: true,
-        bold_large: true,
-        show_files_in_tree: true,
-        spacious: false,
+        bold_large: saved.bold_large,
+        show_files_in_tree: saved.show_files_in_tree,
+        spacious: saved.spacious,
         expanded_dirs: Set.new<u64>(),
         expanded_groups: Set.new<u64>(),
         selected_node: .None,
         context_node: .None,
         treemap_focus: .None,
+        treemap_hover_idx: .None,
+        treemap_hover_x: 0.0,
+        treemap_hover_y: 0.0,
+        explorer_row_limit: 300u64,
+        dup_group_limit: 40u64,
         search_query: "",
         filter_drawer_open: false,
         filter_pattern: "",
+        filter_error: "",
         hide_empty: false,
         admin_prompt_open: false,
         admin_banner_dismissed: false,
@@ -217,7 +260,11 @@ pub fn AppState.init(
         new_folder_input: "",
         new_folder_error: "",
         toast_msg: "",
+        toast_expires_ms: 0u64,
+        clock_ms: 0u64,
         screenshot_mode: screenshot_mode,
+        win_w: WIN_W,
+        win_h: WIN_H,
         scanning: false,
         scan_id: 0u64,
         pending_scan_path: .None,
@@ -230,6 +277,13 @@ pub fn AppState.init(
         scan_prog_elapsed_ms: 0u64,
         scan_anim_ms: 0u64,
         scan_preview: [],
+        dup_scanning: false,
+        dup_job_id: 0u64,
+        pending_dup_req: .None,
+        dup_cancel_requested: false,
+        dup_prog_done: 0u64,
+        dup_prog_total: 0u64,
+        dup_prog_groups: 0u64,
     }
     if screenshot_mode {
         state.run_scan_sync(initial_path)
@@ -239,10 +293,65 @@ pub fn AppState.init(
     state
 }
 
+pub fn AppState.set_toast(mut a: AppState, msg: str) {
+    a.toast_msg = msg.clone()
+    a.toast_expires_ms = a.clock_ms + 3600u64
+}
+
+pub fn AppState.tick_toast(mut a: AppState, now_ms: u64) -> bool {
+    a.clock_ms = now_ms
+    if !a.toast_msg.is_empty() && a.toast_expires_ms > 0u64 && now_ms >= a.toast_expires_ms {
+        a.toast_msg = ""
+        a.toast_expires_ms = 0u64
+        return true
+    }
+    false
+}
+
+pub fn AppState.persist_settings(a: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if a.screenshot_mode { return }
+    let s = AppSettings {
+        always_admin: a.always_admin,
+        language_preference: a.i18n.preference,
+        advanced_mode: a.advanced_mode,
+        spacious: a.spacious,
+        bold_large: a.bold_large,
+        show_files_in_tree: a.show_files_in_tree,
+        size_unit: a.size_unit,
+        treemap_opts: a.treemap_opts,
+        recent_scans: a.recent_scans.clone(),
+    }
+    save_app_settings(a.exe_path, s)
+}
+
+pub fn AppState.record_recent_scan(mut a: AppState, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let norm = normalize_windows_path(path)
+    if norm.is_empty() { return }
+    let lower = std.text.ascii_lower_str(norm)
+    let next: Vec<str> = []
+    next.push(norm.clone())
+    for p in a.recent_scans {
+        if next.len() >= MAX_RECENT_SCANS { break }
+        if std.text.ascii_lower_str(p) != lower {
+            next.push(p.clone())
+        }
+    }
+    a.recent_scans = move next
+    a.persist_settings()
+}
+
+pub fn AppState.handle_dropped_folder(mut a: AppState, path: str) {
+    let norm = normalize_windows_path(path)
+    if norm.is_empty() || !validate_cli_path(norm) { return }
+    a.set_toast(a.i18n.tf1("status.droppedFolder", "path", truncate_ellipsis(leaf_name(norm), 32u64)))
+    a.start_or_prompt_scan(norm)
+}
+
+/// Only prompts for Admin before scanning protected Windows system roots/folders (e.g. C:\, C:\Windows, C:\Program Files).
 pub fn AppState.start_or_prompt_scan(mut a: AppState, path: str) {
     let norm = normalize_windows_path(path)
     a.active_tab = .Explorer
-    if !a.is_admin && !a.admin_prompt_suppressed && !a.screenshot_mode {
+    if !a.is_admin && !a.admin_prompt_suppressed && !a.screenshot_mode && is_protected_system_path(norm) {
         a.pre_scan_admin_path = .Some(move norm)
         return
     }
@@ -266,6 +375,11 @@ pub fn AppState.request_scan(mut a: AppState, path: str) {
     a.scan_preview = []
     a.context_node = .None
     a.dup_report = .None
+    a.dup_scanning = false
+    a.dup_cancel_requested = true
+    a.dup_group_limit = 40u64
+    a.explorer_row_limit = 300u64
+    a.treemap_hover_idx = .None
     a.admin_banner_dismissed = false
 
     let empty = ScanTree.empty(norm)
@@ -287,7 +401,7 @@ pub fn AppState.request_scan(mut a: AppState, path: str) {
     a.treemap_focus = .None
 }
 
-pub fn AppState.apply_scan_update(mut a: AppState, move upd: ScanUpdate) -> bool {
+pub fn AppState.apply_scan_update(mut a: AppState, move upd: ScanUpdate) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     match move upd {
         .Progress { scan_id, root_path: _, files, folders, allocated, size: _, errors, current_path, elapsed_ms, top_preview } => {
             if scan_id != a.scan_id { return false }
@@ -306,11 +420,37 @@ pub fn AppState.apply_scan_update(mut a: AppState, move upd: ScanUpdate) -> bool
             a.cancel_requested = false
             a.scan_preview = []
             let denied = tree.access_denied_count()
+            let done_root = tree.root_path.clone()
             a.tree = move tree
             a.metrics = move metrics
             a.excluded_count = excluded_count
             a.analytics = move analytics
             a.init_selection_after_scan(denied)
+            a.record_recent_scan(done_root)
+            true
+        }
+    }
+}
+
+pub fn AppState.apply_dup_update(mut a: AppState, move upd: DupUpdate) -> bool {
+    match move upd {
+        .Progress { job_id, processed, total, groups_found } => {
+            if job_id != a.dup_job_id { return false }
+            a.dup_prog_done = processed
+            a.dup_prog_total = total
+            a.dup_prog_groups = groups_found
+            true
+        }
+        .Complete { job_id, report, cancelled } => {
+            if job_id != a.dup_job_id { return false }
+            a.dup_scanning = false
+            a.dup_cancel_requested = false
+            a.dup_group_limit = 40u64
+            if cancelled {
+                a.set_toast(a.i18n.t("status.duplicatesCancelled"))
+            } else {
+                a.dup_report = .Some(move report)
+            }
             true
         }
     }
@@ -321,6 +461,8 @@ priv fn AppState.init_selection_after_scan(mut a: AppState, denied: u64) {
     a.expanded_groups = Set.new<u64>()
     a.context_node = .None
     a.dup_report = .None
+    a.treemap_hover_idx = .None
+    a.explorer_row_limit = 300u64
     a.admin_banner_dismissed = false
 
     if a.tree.root_id is .Some(root) {
@@ -359,13 +501,21 @@ pub fn AppState.run_scan_sync(mut a: AppState, path: str) needs { std.sys.Fs, st
 
 pub fn AppState.recompute_metrics(mut a: AppState) needs { std.sys.Clock } {
     let rules: Vec<FilterRule> = []
-    if !a.filter_pattern.trim().is_empty() {
-        rules.push(FilterRule {
-            enabled: true,
-            target: .FullPath,
-            op: .WildcardExclude,
-            pattern: a.filter_pattern.clone(),
-        })
+    let pat = a.filter_pattern.trim()
+    if !pat.is_empty() {
+        if pat.len() > MAX_FILTER_PATTERN_LEN {
+            a.filter_error = a.i18n.t("filter.tooLong")
+        } else {
+            a.filter_error = ""
+            rules.push(FilterRule {
+                enabled: true,
+                target: .FullPath,
+                op: .WildcardExclude,
+                pattern: pat.clone(),
+            })
+        }
+    } else {
+        a.filter_error = ""
     }
     let (m, excl) = compute_metrics(a.tree, rules, a.hide_empty)
     a.metrics = move m
@@ -388,6 +538,14 @@ pub fn AppState.expand_to_level(mut a: AppState, max_lvl: Option<u32>) {
     }
 }
 
+priv fn AppState.expand_ancestors_of(mut a: AppState, id: u64) {
+    let cur: Option<u64> = if a.tree.nodes.get_view(id) is .Some(n) { n.parent } else { .None }
+    while cur is .Some(pid) {
+        a.expanded_dirs.insert(pid)
+        cur = if a.tree.nodes.get_view(pid) is .Some(pn) { pn.parent } else { .None }
+    }
+}
+
 pub fn handle_msg(
     mut s: AppState,
     move msg: Msg,
@@ -407,14 +565,21 @@ pub fn handle_msg(
             }
         }
         .RefreshScan => {
-            let p = s.tree.root_path.clone()
-            s.drives = list_drives()
-            s.start_or_prompt_scan(p)
+            if !s.scanning {
+                let p = s.tree.root_path.clone()
+                s.drives = list_drives()
+                s.request_scan(p)
+            }
         }
         .NavigateParent => {
             if parent_dir_path(s.tree.root_path) is .Some(p) {
                 s.start_or_prompt_scan(p)
+            } else {
+                s.set_toast(s.i18n.t("nav.atRoot"))
             }
+        }
+        .UpAtRootHint => {
+            s.set_toast(s.i18n.t("nav.atRoot"))
         }
         .ToggleAdvanced => {
             s.advanced_mode = !s.advanced_mode
@@ -424,37 +589,92 @@ pub fn handle_msg(
                     s.active_tab = .Explorer
                 }
             }
+            s.persist_settings()
         }
-        .ToggleTreemap => s.treemap_opts.visible = !s.treemap_opts.visible
+        .ToggleTreemap => {
+            s.treemap_opts.visible = !s.treemap_opts.visible
+            s.treemap_hover_idx = .None
+            s.persist_settings()
+        }
         .ToggleTreemapDock => {
             s.treemap_opts.dock = match s.treemap_opts.dock {
                 .Right => .Bottom
                 .Bottom => .Right
             }
+            s.treemap_hover_idx = .None
+            s.persist_settings()
         }
-        .SetTreemapDetail { level } => s.treemap_opts.detail_level = level
-        .ToggleTreemapFiles => s.treemap_opts.show_single_files = !s.treemap_opts.show_single_files
-        .ToggleTreemapHierarchy => s.treemap_opts.show_hierarchy = !s.treemap_opts.show_hierarchy
-        .ToggleTreemapLabels => s.treemap_opts.show_labels = !s.treemap_opts.show_labels
-        .ToggleTreemapLegend => s.treemap_opts.show_legend = !s.treemap_opts.show_legend
-        .ToggleTreemapFreeSpace => s.treemap_opts.show_free_space = !s.treemap_opts.show_free_space
+        .SetTreemapDetail { level } => {
+            s.treemap_opts.detail_level = level
+            s.treemap_hover_idx = .None
+            s.persist_settings()
+        }
+        .ToggleTreemapFiles => {
+            s.treemap_opts.show_single_files = !s.treemap_opts.show_single_files
+            s.treemap_hover_idx = .None
+            s.persist_settings()
+        }
+        .ToggleTreemapHierarchy => {
+            s.treemap_opts.show_hierarchy = !s.treemap_opts.show_hierarchy
+            s.persist_settings()
+        }
+        .ToggleTreemapLabels => {
+            s.treemap_opts.show_labels = !s.treemap_opts.show_labels
+            s.persist_settings()
+        }
+        .ToggleTreemapLegend => {
+            s.treemap_opts.show_legend = !s.treemap_opts.show_legend
+            s.persist_settings()
+        }
+        .ToggleTreemapFreeSpace => {
+            s.treemap_opts.show_free_space = !s.treemap_opts.show_free_space
+            s.treemap_hover_idx = .None
+            s.persist_settings()
+        }
         .TreemapZoomOut => {
             if s.treemap_focus is .Some(fid) {
                 if s.tree.nodes.get_view(fid) is .Some(n) {
                     if n.parent is .Some(pid) {
                         s.treemap_focus = .Some(pid)
                         s.selected_node = .Some(pid)
+                        s.treemap_hover_idx = .None
                     }
                 }
             }
         }
         .TreemapZoomNode { id } => {
             if s.tree.nodes.get_view(id) is .Some(n) {
+                s.expand_ancestors_of(id)
                 if n.is_dir {
                     s.treemap_focus = .Some(id)
                     s.expanded_dirs.insert(id)
                 }
                 s.selected_node = .Some(id)
+                s.treemap_hover_idx = .None
+            }
+        }
+        .TreemapHover { idx, x, y } => {
+            s.treemap_hover_idx = idx
+            s.treemap_hover_x = x
+            s.treemap_hover_y = y
+        }
+        .TreemapLeave => {
+            s.treemap_hover_idx = .None
+        }
+        .TreemapTileClick { id, is_dir, double_click } => {
+            s.expand_ancestors_of(id)
+            s.selected_node = .Some(id)
+            s.context_node = .None
+            if double_click && is_dir {
+                s.treemap_focus = .Some(id)
+                s.expanded_dirs.insert(id)
+                s.treemap_hover_idx = .None
+            } else if !is_dir {
+                if s.tree.nodes.get_view(id) is .Some(n) {
+                    if n.parent is .Some(pid) {
+                        s.expanded_groups.insert(pid)
+                    }
+                }
             }
         }
         .SetDisplayMode { mode } => {
@@ -476,6 +696,7 @@ pub fn handle_msg(
                 .B => .Tb
                 .Tb => .Auto
             }
+            s.persist_settings()
         }
         .ExpandLevel { level } => s.expand_to_level(.Some(level.to_u32()))
         .CollapseAll => s.expand_to_level(.Some(0u32))
@@ -496,6 +717,7 @@ pub fn handle_msg(
             }
             s.selected_node = .Some(id)
             s.treemap_focus = .Some(id)
+            s.treemap_hover_idx = .None
         }
         .ToggleFileGroup { parent_id } => {
             if s.expanded_groups.contains(parent_id) {
@@ -515,6 +737,9 @@ pub fn handle_msg(
                 }
             }
         }
+        .LoadMoreRows => {
+            s.explorer_row_limit += 300u64
+        }
         .OpenContextFor { id } => {
             s.selected_node = .Some(id)
             s.context_node = .Some(id)
@@ -526,7 +751,7 @@ pub fn handle_msg(
         }
         .CopyPath { path } => {
             copy_to_clipboard(path)
-            s.toast_msg = s.i18n.t("status.copied")
+            s.set_toast(s.i18n.t("status.copied"))
             s.context_node = .None
         }
         .RequestRecycle { path, name, size, is_dir } => {
@@ -538,11 +763,11 @@ pub fn handle_msg(
                 let ok = move_to_recycle_bin(p, is_dir)
                 s.recycle_target = .None
                 if ok {
-                    s.toast_msg = s.i18n.t("status.recycled")
+                    s.set_toast(s.i18n.t("status.recycled"))
                     let root = s.tree.root_path.clone()
                     s.request_scan(root)
                 } else {
-                    s.toast_msg = "Recycle failed"
+                    s.set_toast(s.i18n.t("status.recycleFailed"))
                 }
             }
         }
@@ -552,6 +777,7 @@ pub fn handle_msg(
             s.new_folder_input = ""
             s.new_folder_error = ""
             s.context_node = .None
+            cmds.focus(ui.key("root").child("nf_ov").child("nf_card").child("nf_box").child("nf_in"))
         }
         .SetNewFolderInput { text } => {
             s.new_folder_input = move text
@@ -559,30 +785,54 @@ pub fn handle_msg(
         }
         .ConfirmNewFolder => {
             if s.new_folder_parent is .Some(parent) {
-                if !validate_folder_name(s.new_folder_input) {
-                    s.new_folder_error = s.i18n.t("dialogs.newFolderInvalid")
+                let trimmed = s.new_folder_input.trim()
+                if trimmed.is_empty() {
+                    s.new_folder_error = s.i18n.t("dialogs.newFolderEmpty")
+                    cmds.focus(ui.key("root").child("nf_ov").child("nf_card").child("nf_box").child("nf_in"))
+                } else if trimmed.len() > MAX_FOLDER_NAME_LEN {
+                    s.new_folder_error = s.i18n.t("dialogs.newFolderTooLong")
+                    cmds.focus(ui.key("root").child("nf_ov").child("nf_card").child("nf_box").child("nf_in"))
                 } else {
-                    let target = join_child_path(parent, s.new_folder_input.trim())
-                    let ok = try {
-                        std.sys.Fs.create_dir(target)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                    if ok {
-                        s.new_folder_parent = .None
-                        s.toast_msg = s.i18n.t("status.folderCreated")
-                        let root = s.tree.root_path.clone()
-                        s.request_scan(root)
-                    } else {
-                        s.new_folder_error = s.i18n.t("dialogs.newFolderInvalid")
+                    match create_folder_detailed(parent, trimmed) {
+                        .Ok(_) => {
+                            s.new_folder_parent = .None
+                            s.new_folder_error = ""
+                            s.set_toast(s.i18n.t("status.folderCreated"))
+                            let root = s.tree.root_path.clone()
+                            s.request_scan(root)
+                        }
+                        .Err(.InvalidName) => {
+                            s.new_folder_error = s.i18n.t("dialogs.newFolderInvalid")
+                            cmds.focus(ui.key("root").child("nf_ov").child("nf_card").child("nf_box").child("nf_in"))
+                        }
+                        .Err(.AlreadyExists) => {
+                            s.new_folder_error = s.i18n.tf1("dialogs.newFolderExists", "name", trimmed)
+                            cmds.focus(ui.key("root").child("nf_ov").child("nf_card").child("nf_box").child("nf_in"))
+                        }
+                        .Err(.AccessDenied) => {
+                            s.new_folder_error = s.i18n.t("dialogs.newFolderDenied")
+                            cmds.focus(ui.key("root").child("nf_ov").child("nf_card").child("nf_box").child("nf_in"))
+                        }
+                        .Err(.Other) => {
+                            s.new_folder_error = s.i18n.t("dialogs.newFolderFailed")
+                            cmds.focus(ui.key("root").child("nf_ov").child("nf_card").child("nf_box").child("nf_in"))
+                        }
                     }
                 }
             }
         }
-        .CancelNewFolder => s.new_folder_parent = .None
-        .SetSearch { query } => s.search_query = move query
-        .ClearSearch => s.search_query = ""
+        .CancelNewFolder => {
+            s.new_folder_parent = .None
+            s.new_folder_error = ""
+        }
+        .SetSearch { query } => {
+            s.search_query = sanitize_search_query(query)
+            s.explorer_row_limit = 300u64
+        }
+        .ClearSearch => {
+            s.search_query = ""
+            s.explorer_row_limit = 300u64
+        }
         .ToggleFilterDrawer => s.filter_drawer_open = !s.filter_drawer_open
         .SetFilterPattern { text } => {
             s.filter_pattern = move text
@@ -594,16 +844,29 @@ pub fn handle_msg(
         }
         .ClearFilter => {
             s.filter_pattern = ""
+            s.filter_error = ""
             s.hide_empty = false
             s.recompute_metrics()
         }
         .OpenSettings => s.settings_open = true
         .CloseSettings => s.settings_open = false
-        .SetLanguage { pref } => s.i18n.set_preference(pref)
+        .SetLanguage { pref } => {
+            s.i18n.set_preference(pref)
+            s.persist_settings()
+        }
         .ToggleSizeBars => s.show_size_bars = !s.show_size_bars
-        .ToggleBoldLarge => s.bold_large = !s.bold_large
-        .ToggleShowFiles => s.show_files_in_tree = !s.show_files_in_tree
-        .ToggleSpacious => s.spacious = !s.spacious
+        .ToggleBoldLarge => {
+            s.bold_large = !s.bold_large
+            s.persist_settings()
+        }
+        .ToggleShowFiles => {
+            s.show_files_in_tree = !s.show_files_in_tree
+            s.persist_settings()
+        }
+        .ToggleSpacious => {
+            s.spacious = !s.spacious
+            s.persist_settings()
+        }
         .OpenErrors => s.errors_open = true
         .CloseErrors => s.errors_open = false
         .DismissAdminBanner => s.admin_banner_dismissed = true
@@ -613,7 +876,7 @@ pub fn handle_msg(
         }
         .ToggleAlwaysAdmin => {
             s.always_admin = !s.always_admin
-            save_always_admin(s.exe_path, s.always_admin)
+            s.persist_settings()
         }
         .ConfirmPreScanAdmin => {
             let target = s.pre_scan_admin_path.clone() ?? s.tree.root_path.clone()
@@ -621,7 +884,7 @@ pub fn handle_msg(
             if relaunch_as_admin(s.exe_path, target, false) {
                 cmds.quit()
             } else {
-                s.toast_msg = s.i18n.t("dialogs.adminNote")
+                s.set_toast(s.i18n.t("dialogs.adminNote"))
                 s.admin_prompt_suppressed = true
                 s.request_scan(target)
             }
@@ -638,12 +901,48 @@ pub fn handle_msg(
             if relaunch_as_admin(s.exe_path, s.tree.root_path, false) {
                 cmds.quit()
             } else {
-                s.toast_msg = s.i18n.t("dialogs.adminNote")
+                s.set_toast(s.i18n.t("dialogs.adminNote"))
             }
         }
         .RunDuplicates => {
-            let report = find_duplicates(s.tree, s.metrics)
-            s.dup_report = .Some(move report)
+            if !s.dup_scanning && !s.scanning {
+                let cands = collect_dup_candidates(s.tree, s.metrics)
+                s.dup_job_id += 1u64
+                s.dup_scanning = true
+                s.dup_cancel_requested = false
+                s.dup_prog_done = 0u64
+                s.dup_prog_total = cands.len()
+                s.dup_prog_groups = 0u64
+                s.dup_group_limit = 40u64
+                s.pending_dup_req = .Some(DupRequest {
+                    job_id: s.dup_job_id,
+                    candidates: move cands,
+                })
+            }
+        }
+        .StopDuplicates => {
+            if s.dup_scanning {
+                s.dup_cancel_requested = true
+            }
+        }
+        .LoadMoreDuplicates => {
+            s.dup_group_limit += 40u64
+        }
+        .ExportDuplicates { fmt } => {
+            if s.dup_report is .Some(rep) {
+                let def_name = if fmt == "json" { "crimsontree-duplicates.json" } else { "crimsontree-duplicates.csv" }
+                if save_file_dialog(def_name, fmt) is .Some(dest) {
+                    let res = if fmt == "json" {
+                        export_duplicates_json(dest, rep.groups)
+                    } else {
+                        export_duplicates_csv(dest, rep.groups)
+                    }
+                    match res {
+                        .Ok(_) => s.set_toast(s.i18n.tf1("export.saved", "path", dest))
+                        .Err(_) => s.set_toast(s.i18n.t("export.failed"))
+                    }
+                }
+            }
         }
         .ExportReport { fmt } => {
             let def_name = match fmt {
@@ -660,8 +959,8 @@ pub fn handle_msg(
                     _ => export_html(dest, s.tree, s.metrics, s.size_unit, s.decimals)
                 }
                 match res {
-                    .Ok(_) => s.toast_msg = s.i18n.tf1("export.saved", "path", dest)
-                    .Err(e) => s.toast_msg = s.i18n.tf1("export.failed", "error", e)
+                    .Ok(_) => s.set_toast(s.i18n.tf1("export.saved", "path", dest))
+                    .Err(_) => s.set_toast(s.i18n.t("export.failed"))
                 }
             }
         }
@@ -700,10 +999,10 @@ priv fn node_metric_val(s: AppState, id: u64) -> u64 {
     }
 }
 
-priv fn build_visible_rows(s: AppState) -> Vec<FlatRow> {
+priv fn build_visible_rows(s: AppState) -> (Vec<FlatRow>, u64) {
     let rows: Vec<FlatRow> = []
-    let .Some(root) = s.tree.root_id else { return rows }
-    if s.metrics.len() != s.tree.nodes.len() { return rows }
+    let .Some(root) = s.tree.root_id else { return (move rows, 0u64) }
+    if s.metrics.len() != s.tree.nodes.len() { return (move rows, 0u64) }
 
     let q = std.text.ascii_lower_str(s.search_query.trim())
     let has_search = !q.is_empty()
@@ -723,8 +1022,9 @@ priv fn build_visible_rows(s: AppState) -> Vec<FlatRow> {
 
     let root_val = node_metric_val(s, root)
     let base = if root_val > 0u64 { root_val } else { 1u64 }
-    collect_rows(s, root, 0u32, base, has_search, match_set, mut rows)
-    rows
+    let total_seen: u64 = 0u64
+    collect_rows(s, root, 0u32, base, has_search, match_set, s.explorer_row_limit, mut rows, mut total_seen)
+    (move rows, total_seen)
 }
 
 priv fn collect_rows(
@@ -734,31 +1034,39 @@ priv fn collect_rows(
     parent_val: u64,
     has_search: bool,
     match_set: Set<u64>,
+    row_limit: u64,
     mut out: Vec<FlatRow>,
+    mut total_seen: u64,
 ) {
-    if out.len() >= 180u64 { return }
     if !s.metrics[dir_id].visible { return }
     if has_search && !match_set.contains(dir_id) { return }
 
     let node = s.tree.nodes[dir_id]
     let m = s.metrics[dir_id]
-    out.push(FlatRow {
-        is_dir: true,
-        is_file_group: false,
-        node_id: dir_id,
-        parent_dir: dir_id,
-        file_group_count: 0u64,
-        depth: depth,
-        parent_val: parent_val,
-        name: node.name.clone(),
-        size: m.size,
-        allocated: m.allocated,
-        files: m.file_count,
-        folders: m.folder_count,
-        modified_sec: node.modified_sec,
-        is_compressed: node.is_compressed,
-        extension: "",
-    })
+    total_seen += 1u64
+    if out.len() < row_limit {
+        out.push(FlatRow {
+            is_dir: true,
+            is_file_group: false,
+            node_id: dir_id,
+            parent_dir: dir_id,
+            file_group_count: 0u64,
+            depth: depth,
+            parent_val: parent_val,
+            name: node.name.clone(),
+            size: m.size,
+            allocated: m.allocated,
+            optical_size: m.optical_size,
+            files: m.file_count,
+            folders: m.folder_count,
+            modified_sec: node.modified_sec,
+            is_compressed: node.is_compressed,
+            extension: "",
+            attr_string: node.attr_string.clone(),
+            file_type: node.file_type.clone(),
+            path_len: node.path.len(),
+        })
+    }
 
     let expanded = has_search || s.expanded_dirs.contains(dir_id)
     if !expanded { return }
@@ -785,38 +1093,46 @@ priv fn collect_rows(
     }
 
     for cid in subdirs {
-        if out.len() >= 180u64 { break }
-        collect_rows(s, cid, depth + 1u32, my_val, has_search, match_set, mut out)
+        collect_rows(s, cid, depth + 1u32, my_val, has_search, match_set, row_limit, mut out, mut total_seen)
     }
 
-    if !dfiles.is_empty() && out.len() < 180u64 {
+    if !dfiles.is_empty() {
         let gsz: u64 = 0u64
         let gal: u64 = 0u64
+        let gopt: u64 = 0u64
         let gmod: i64 = 0
         for fid in dfiles {
             let fm = s.metrics[fid]
             gsz += fm.size
             gal += fm.allocated
+            gopt += fm.optical_size
             let fmod = s.tree.nodes[fid].modified_sec
             if fmod > gmod { gmod = fmod }
         }
-        out.push(FlatRow {
-            is_dir: false,
-            is_file_group: true,
-            node_id: dir_id,
-            parent_dir: dir_id,
-            file_group_count: dfiles.len(),
-            depth: depth + 1u32,
-            parent_val: my_val,
-            name: s.i18n.tp("virtual.filesGroup", dfiles.len()),
-            size: gsz,
-            allocated: gal,
-            files: dfiles.len(),
-            folders: 0u64,
-            modified_sec: gmod,
-            is_compressed: false,
-            extension: "",
-        })
+        total_seen += 1u64
+        if out.len() < row_limit {
+            out.push(FlatRow {
+                is_dir: false,
+                is_file_group: true,
+                node_id: dir_id,
+                parent_dir: dir_id,
+                file_group_count: dfiles.len(),
+                depth: depth + 1u32,
+                parent_val: my_val,
+                name: s.i18n.tp("virtual.filesGroup", dfiles.len()),
+                size: gsz,
+                allocated: gal,
+                optical_size: gopt,
+                files: dfiles.len(),
+                folders: 0u64,
+                modified_sec: gmod,
+                is_compressed: false,
+                extension: "",
+                attr_string: "-",
+                file_type: "-",
+                path_len: node.path.len(),
+            })
+        }
         if has_search || s.expanded_groups.contains(dir_id) {
             let gv = match s.display_mode {
                 .Allocated => gal
@@ -825,7 +1141,8 @@ priv fn collect_rows(
             }
             let gbase = if gv > 0u64 { gv } else { 1u64 }
             for fid in dfiles {
-                if out.len() >= 180u64 { break }
+                total_seen += 1u64
+                if out.len() >= row_limit { continue }
                 let fn_node = s.tree.nodes[fid]
                 let fm = s.metrics[fid]
                 out.push(FlatRow {
@@ -839,11 +1156,15 @@ priv fn collect_rows(
                     name: fn_node.name.clone(),
                     size: fm.size,
                     allocated: fm.allocated,
+                    optical_size: fm.optical_size,
                     files: 1u64,
                     folders: 0u64,
                     modified_sec: fn_node.modified_sec,
                     is_compressed: fn_node.is_compressed,
                     extension: fn_node.extension.clone(),
+                    attr_string: fn_node.attr_string.clone(),
+                    file_type: fn_node.file_type.clone(),
+                    path_len: fn_node.path.len(),
                 })
             }
         }
@@ -882,11 +1203,13 @@ priv fn should_swap(s: AppState, a: u64, b: u64) -> bool {
             .Files => ma.file_count < mb.file_count
             .Folders => ma.folder_count < mb.folder_count
             .Modified => na.modified_sec < nb.modified_sec
+            .Compression => comp_pct(ma.size, ma.allocated) < comp_pct(mb.size, mb.allocated)
+            .Attributes => std.text.ascii_lower_str(na.attr_string) < std.text.ascii_lower_str(nb.attr_string)
+            .FileType => std.text.ascii_lower_str(na.file_type) < std.text.ascii_lower_str(nb.file_type)
             .Optical => ma.optical_size < mb.optical_size
             .DirLevel => na.depth < nb.depth
             .PathLen => na.path.len() < nb.path.len()
             .AvgSize => avg_file_size(ma.size, ma.file_count) < avg_file_size(mb.size, mb.file_count)
-            _ => ma.allocated < mb.allocated
         }
     }
     if s.sort.descending { less } else { !less && a != b }
@@ -919,6 +1242,107 @@ priv fn build_breadcrumbs(path: str) -> Vec<(str, str)> {
     out
 }
 
+/// Reusable Primary Crimson CTA Button (>=44px / 48px, exact 2:1 horizontal-to-vertical padding, WCAG AA >=4.5:1, 6 states).
+priv fn draw_primary_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    height_pt: f32,
+    fill_w: bool,
+    disabled: bool,
+    loading: bool,
+    move msg: Msg,
+) {
+    let py: f32 = if height_pt >= 48.0 { 12.0 } else { 11.0 }
+    let px: f32 = py * 2.0
+    let st = if disabled {
+        v.style(ui.Style {
+            bg: .Some(btn_disabled_bg()),
+            border_w: 1.0,
+            border: .Some(btn_disabled_border()),
+            radius: 4.0,
+            pad: ui.Insets.xy(px, py),
+        })
+    } else if loading {
+        v.style(ui.Style {
+            bg: .Some(crimson_cta_loading()),
+            hover_bg: .Some(crimson_cta()),
+            pressed_bg: .Some(crimson_cta_pressed()),
+            border_w: 1.5,
+            border: .Some(focus_ring()),
+            radius: 4.0,
+            pad: ui.Insets.xy(px, py),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(crimson_cta()),
+            hover_bg: .Some(crimson_cta_hover()),
+            pressed_bg: .Some(crimson_cta_pressed()),
+            border_w: 1.0,
+            border: .Some(crimson_cta_hover()),
+            radius: 4.0,
+            pad: ui.Insets.xy(px, py),
+        })
+    }
+    let txt = v.style(ui.Style {
+        color: .Some(if disabled { btn_disabled_text() } else { ink_on_cta() }),
+        font: font_btn_bold(if height_pt >= 48.0 { 13.5 } else { 12.5 }),
+    })
+    let w_sz: ui.Sizing = if fill_w { .Fill } else { .Hug }
+    v.row(key, ui.Box { w: w_sz, h: .Fixed { pt: height_pt }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if !disabled { v.on_click(move msg) }
+        v.text("lbl", label, txt)
+    }
+}
+
+/// Reusable Secondary Button (>=44px, exact 2:1 padding, all 6 states).
+priv fn draw_secondary_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    disabled: bool,
+    move msg: Msg,
+) {
+    let st = if disabled {
+        v.style(ui.Style {
+            bg: .Some(btn_disabled_bg()),
+            border_w: 1.0,
+            border: .Some(btn_disabled_border()),
+            radius: 4.0,
+            pad: ui.Insets.xy(20.0, 10.0),
+        })
+    } else if active {
+        v.style(ui.Style {
+            bg: .Some(bg_selected()),
+            hover_bg: .Some(bg_hover()),
+            pressed_bg: .Some(bg_pressed()),
+            border_w: 1.5,
+            border: .Some(focus_ring()),
+            radius: 4.0,
+            pad: ui.Insets.xy(20.0, 10.0),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(bg_elevated()),
+            hover_bg: .Some(bg_hover()),
+            pressed_bg: .Some(bg_pressed()),
+            border_w: 1.0,
+            border: .Some(border_strong()),
+            radius: 4.0,
+            pad: ui.Insets.xy(20.0, 10.0),
+        })
+    }
+    let txt = v.style(ui.Style {
+        color: .Some(if disabled { btn_disabled_text() } else if active { text_primary() } else { text_body() }),
+        font: font_btn(12.5, active),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if !disabled { v.on_click(move msg) }
+        v.text("lbl", label, txt)
+    }
+}
+
 /// Complete declarative GPU UI for CrimsonTree (blood-lang.org editorial aesthetic).
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { bg: .Some(bg_void()) })
@@ -944,7 +1368,6 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                         draw_filter_drawer(s, mut v)
                     }
                 }
-                // Central Workspace
                 let ws_pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0), bg: .Some(bg_void()) })
                 v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: ws_pad }) { mut v =>
                     draw_admin_banner(s, mut v)
@@ -962,12 +1385,12 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Overlays / Modals (drawn cleanly above the shell)
+        // Overlays / Modals
         if s.settings_open { draw_settings_modal(s, mut v) }
         if s.pre_scan_admin_path is .Some(p) { draw_pre_scan_admin_modal(s, p, mut v) }
         if s.admin_prompt_open { draw_admin_prompt_modal(s, mut v) }
         if s.errors_open { draw_errors_modal(s, mut v) }
-        if s.recycle_target is .Some((p, name, sz, _)) { draw_recycle_modal(s, p, name, sz, mut v) }
+        if s.recycle_target is .Some((p, name, sz, is_dir)) { draw_recycle_modal(s, p, name, sz, is_dir, mut v) }
         if s.new_folder_parent is .Some(parent) { draw_new_folder_modal(s, parent, mut v) }
     }
 }
@@ -977,16 +1400,16 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     let section_st = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
     let brand_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(16.0) })
     let tag_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(11.0) })
-    let stamp_box = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 2.0, pad: ui.Insets.xy(5.0, 1.5) })
-    let stamp_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_mono(9.5) })
+    let stamp_box = v.style(ui.Style { bg: .Some(crimson_cta()), radius: 2.0, pad: ui.Insets.xy(6.0, 2.0) })
+    let stamp_txt = v.style(ui.Style { color: .Some(ink_on_cta()), font: font_mono(9.5) })
 
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: 14.0, style: side_st }) { mut v =>
-        // Brand Lockup: Uploaded Blood Drop Tree Logo + CRIMSONTREE (ADMIN badge placed cleanly on tagline row)
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 244.0 }, h: .Fill, gap: 14.0, style: side_st }) { mut v =>
+        // Brand Lockup
         v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             if !s.logo_img.is_none() {
                 v.image("logo", ui.Size { w: 32.0, h: 32.0 }, s.logo_img)
             } else {
-                v.rect("logo_fb", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { bg: .Some(crimson_primary()), radius: 4.0 }) })
+                v.rect("logo_fb", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { bg: .Some(crimson_cta()), radius: 4.0 }) })
             }
             v.col("brand_txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 v.text("name", "CRIMSONTREE", brand_st)
@@ -1001,26 +1424,14 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // 42px Authoritative Red Ink Stamp Primary CTA
-        let cta_st = v.style(ui.Style {
-            bg: .Some(crimson_primary()),
-            hover_bg: .Some(scarlet_bright()),
-            pressed_bg: .Some(blood_deep()),
-            radius: 4.0,
-            pad: ui.Insets.xy(16.0, 10.0),
-        })
-        let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(13.5) })
-        v.row("scan_cta", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .Center, style: cta_st }) { mut v =>
-            if s.scanning {
-                v.on_click(.StopScan)
-                v.text("cta_lbl", s.i18n.t("nav.stop"), cta_txt)
-            } else {
-                v.on_click(.PickScanFolder)
-                v.text("cta_lbl", s.i18n.t("nav.scan"), cta_txt)
-            }
+        // 48px Authoritative Red Ink Primary CTA (24x12 padding, white on #C41832 = 5.56:1 WCAG AA)
+        if s.scanning {
+            draw_primary_btn(mut v, "scan_cta", s.i18n.t("nav.stop"), 48.0, true, false, true, .StopScan)
+        } else {
+            draw_primary_btn(mut v, "scan_cta", s.i18n.t("nav.scan"), 48.0, true, false, false, .PickScanFolder)
         }
 
-        // Views Section
+        // Views Section (44px accessible touch targets)
         v.col("views_sec", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
             v.text("views_hdr", s.i18n.t("nav.views"), section_st)
             draw_nav_item(mut v, "nav_exp", s.i18n.t("tabs.explorer"), s.active_tab is .Explorer, .SelectTab { tab: .Explorer })
@@ -1032,7 +1443,7 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Drives Section (scrollable)
+        // Drives & Recent Section (scrollable)
         v.col("drives_sec", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
             v.text("drv_hdr", s.i18n.t("drives.label"), section_st)
             v.scroll("drv_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
@@ -1043,18 +1454,19 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                     let card_st = v.style(ui.Style {
                         bg: if is_active { .Some(bg_elevated()) } else { .None },
                         hover_bg: .Some(bg_hover()),
+                        pressed_bg: .Some(bg_pressed()),
                         border_w: if is_active { 1.0 } else { 0.0 },
                         border: if is_active { .Some(border_accent()) } else { .None },
                         radius: 4.0,
-                        pad: ui.Insets.xy(10.0, 7.0),
+                        pad: ui.Insets.xy(12.0, 6.0),
                     })
                     let ltr_st = v.style(ui.Style { color: .Some(if is_active { text_primary() } else { text_body() }), font: font_semibold(13.0) })
                     let free_st = v.style(ui.Style { color: .Some(if is_active { text_primary() } else { text_muted() }), font: font_mono(11.0) })
-                    let free_s = s.i18n.tf1("drives.freeShort", "free", format_size(drv.free_bytes, .Auto, 0u64))
+                    let free_s = s.i18n.tf1("drives.freeShort", "free", format_size_loc(drv.free_bytes, .Auto, 0u64, s.i18n.locale))
                     let ratio = drv.used_ratio()
                     let bar_col = if ratio > 0.88 { scarlet_bright() } else if is_active { crimson_primary() } else { blood_muted_bar() }
-                    let fill_pt = (182.0 * ratio)
-                    let clamped_pt = if fill_pt < 4.0 { 4.0 } else if fill_pt > 182.0 { 182.0 } else { fill_pt }
+                    let fill_pt = 186.0 * ratio
+                    let clamped_pt = if fill_pt < 4.0 { 4.0 } else if fill_pt > 186.0 { 186.0 } else { fill_pt }
                     let track_st = v.style(ui.Style { bg: .Some(bar_track()), radius: 2.0, clip_children: true })
                     let fill_st = v.style(ui.Style { bg: .Some(bar_col), radius: 2.0 })
 
@@ -1065,30 +1477,50 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                             v.space()
                             v.text("fr", free_s, free_st)
                         }
-                        v.row("bar", ui.Box { w: .Fixed { pt: 182.0 }, h: .Fixed { pt: 4.0 }, style: track_st }) { mut v =>
+                        v.row("bar", ui.Box { w: .Fixed { pt: 186.0 }, h: .Fixed { pt: 4.0 }, style: track_st }) { mut v =>
                             v.rect("fill", ui.Box { w: .Fixed { pt: clamped_pt }, h: .Fixed { pt: 4.0 }, style: fill_st })
+                        }
+                    }
+                }
+
+                if !s.recent_scans.is_empty() {
+                    v.rect("rec_sp", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 } })
+                    v.text("rec_hdr", s.i18n.t("drives.recent"), section_st)
+                    let rec_st = v.style(ui.Style {
+                        hover_bg: .Some(bg_hover()),
+                        pressed_bg: .Some(bg_pressed()),
+                        radius: 4.0,
+                        pad: ui.Insets.xy(10.0, 5.0),
+                    })
+                    let rec_txt = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(11.5) })
+                    let rcap = if s.recent_scans.len() < 4u64 { s.recent_scans.len() } else { 4u64 }
+                    for ri in 0..rcap {
+                        let rp = s.recent_scans[ri]
+                        v.row_at("rec", ri, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: rec_st }) { mut v =>
+                            v.on_click(.ScanPath { path: rp.clone() })
+                            v.text("rl", truncate_ellipsis(leaf_name(rp), 26u64), rec_txt)
                         }
                     }
                 }
             }
         }
 
-        // Sidebar Footer: Divider + Advanced Mode Switch + Settings with Red Ink Locale Stamp
+        // Sidebar Footer: Divider + Advanced Mode Switch + 44px Settings Button
         v.rect("ft_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
         v.col("footer", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
             let adv_lbl_st = v.style(ui.Style { color: .Some(if s.advanced_mode { text_primary() } else { text_secondary() }), font: font_regular(12.5) })
             let sw_track = v.style(ui.Style {
-                bg: .Some(if s.advanced_mode { crimson_primary() } else { bg_elevated() }),
+                bg: .Some(if s.advanced_mode { crimson_cta() } else { bg_elevated() }),
                 border_w: if s.advanced_mode { 0.0 } else { 1.0 },
                 border: .Some(border_strong()),
                 radius: 10.0,
                 pad: ui.Insets.all(2.0),
             })
             let sw_knob = v.style(ui.Style {
-                bg: .Some(if s.advanced_mode { ink_on_red() } else { text_secondary() }),
+                bg: .Some(if s.advanced_mode { ink_on_cta() } else { text_secondary() }),
                 radius: 8.0,
             })
-            v.row("adv_row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+            v.row("adv_row", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
                 v.on_click(.ToggleAdvanced)
                 v.text("adv_t", s.i18n.t("settings.advancedMode"), adv_lbl_st)
                 v.space()
@@ -1106,11 +1538,14 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             let set_st = v.style(ui.Style {
                 bg: if s.settings_open { .Some(bg_elevated()) } else { .None },
                 hover_bg: .Some(bg_hover()),
+                pressed_bg: .Some(bg_pressed()),
+                border_w: if s.settings_open { 1.0 } else { 0.0 },
+                border: if s.settings_open { .Some(focus_ring()) } else { .None },
                 radius: 4.0,
-                pad: ui.Insets.xy(10.0, 7.0),
+                pad: ui.Insets.xy(16.0, 8.0),
             })
             let set_txt = v.style(ui.Style { color: .Some(text_primary()), font: font_regular(13.0) })
-            v.row("set_btn", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, style: set_st }) { mut v =>
+            v.row("set_btn", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, style: set_st }) { mut v =>
                 v.on_click(.OpenSettings)
                 v.text("set_lbl", s.i18n.t("nav.settings"), set_txt)
                 v.space()
@@ -1126,17 +1561,18 @@ priv fn draw_nav_item(mut v: ui.View<Msg>, key: str, label: str, active: bool, m
     let row_st = v.style(ui.Style {
         bg: if active { .Some(bg_elevated()) } else { .None },
         hover_bg: .Some(bg_hover()),
+        pressed_bg: .Some(bg_pressed()),
         border_w: if active { 1.0 } else { 0.0 },
         border: if active { .Some(border_strong()) } else { .None },
         radius: 4.0,
-        pad: ui.Insets.xy(10.0, 7.0),
+        pad: ui.Insets.xy(16.0, 8.0),
     })
     let txt_st = v.style(ui.Style {
         color: .Some(if active { text_primary() } else { text_secondary() }),
         font: if active { font_semibold(13.0) } else { font_regular(13.0) },
     })
     let dot_st = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 3.0 })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
         v.on_click(move msg)
         v.text("lbl", label, txt_st)
         v.space()
@@ -1147,31 +1583,47 @@ priv fn draw_nav_item(mut v: ui.View<Msg>, key: str, label: str, active: bool, m
 }
 
 priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
-    let hdr_st = v.style(ui.Style { bg: .Some(bg_void()), pad: ui.Insets.xy(16.0, 10.0) })
-    let ghost_btn = v.style(ui.Style { hover_bg: .Some(bg_hover()), radius: 4.0, pad: ui.Insets.xy(9.0, 5.0) })
-    let ghost_txt = v.style(ui.Style { color: .Some(text_secondary()), font: font_semibold(13.0) })
+    let hdr_st = v.style(ui.Style { bg: .Some(bg_void()), pad: ui.Insets.xy(16.0, 8.0) })
+    let icon_btn = v.style(ui.Style {
+        bg: .Some(bg_elevated()),
+        hover_bg: .Some(bg_hover()),
+        pressed_bg: .Some(bg_pressed()),
+        border_w: 1.0,
+        border: .Some(border_subtle()),
+        radius: 4.0,
+        pad: ui.Insets.xy(16.0, 8.0),
+    })
+    let icon_btn_dis = v.style(ui.Style {
+        bg: .Some(btn_disabled_bg()),
+        border_w: 1.0,
+        border: .Some(btn_disabled_border()),
+        radius: 4.0,
+        pad: ui.Insets.xy(16.0, 8.0),
+    })
+    let ghost_btn = v.style(ui.Style { hover_bg: .Some(bg_hover()), pressed_bg: .Some(bg_pressed()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0) })
+    let ghost_txt = v.style(ui.Style { color: .Some(text_secondary()), font: font_semibold(13.5) })
+    let dis_txt = v.style(ui.Style { color: .Some(btn_disabled_text()), font: font_semibold(13.5) })
     let crumb_muted = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(12.5) })
     let crumb_parent = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(12.5) })
     let crumb_active = v.style(ui.Style { color: .Some(text_primary()), font: font_semibold(13.0) })
 
-    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 50.0 }, align: .Center, gap: 8.0, style: hdr_st }) { mut v =>
-        // Up & Refresh controls
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 8.0, style: hdr_st }) { mut v =>
+        // Up button (clearly disabled on drive root, explains via toast if clicked) & Refresh (disabled while scanning)
         let has_parent = parent_dir_path(s.tree.root_path) is .Some(_)
-        let up_txt = v.style(ui.Style { color: .Some(if has_parent { text_secondary() } else { text_muted() }), font: font_semibold(13.5) })
-        v.row("btn_up", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: ghost_btn }) { mut v =>
-            if has_parent { v.on_click(.NavigateParent) }
-            v.text("up", "↑", up_txt)
+        v.row("btn_up", ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: if has_parent { icon_btn } else { icon_btn_dis } }) { mut v =>
+            if has_parent { v.on_click(.NavigateParent) } else { v.on_click(.UpAtRootHint) }
+            v.text("up", "↑", if has_parent { ghost_txt } else { dis_txt })
         }
-        v.row("btn_ref", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: ghost_btn }) { mut v =>
-            v.on_click(.RefreshScan)
-            v.text("rf", "↻", ghost_txt)
+        v.row("btn_ref", ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: if s.scanning { icon_btn_dis } else { icon_btn } }) { mut v =>
+            if !s.scanning { v.on_click(.RefreshScan) }
+            v.text("rf", "↻", if s.scanning { dis_txt } else { ghost_txt })
         }
 
         // Interactive Breadcrumbs
         let crumbs = build_breadcrumbs(s.tree.root_path)
         let total = crumbs.len()
         let start = if total > 4u64 { total - 4u64 } else { 0u64 }
-        v.row("crumbs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.row("crumbs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
             if start > 0u64 {
                 v.text("dots", "… ", crumb_muted)
                 v.text("s0", "/", crumb_muted)
@@ -1179,9 +1631,9 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
             for i in start..total {
                 let (lbl, full) = crumbs[i]
                 let is_last = i + 1u64 == total
-                v.row_at("cr", i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: ghost_btn }) { mut v =>
+                v.row_at("cr", i, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: ghost_btn }) { mut v =>
                     if !is_last { v.on_click(.ScanPath { path: full.clone() }) }
-                    v.text("ct", truncate_ellipsis(lbl, 22u64), if is_last { crumb_active } else { crumb_parent })
+                    v.text("ct", truncate_ellipsis(lbl, 20u64), if is_last { crumb_active } else { crumb_parent })
                 }
                 if !is_last {
                     v.text("sl", "/", crumb_muted)
@@ -1197,18 +1649,18 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
             border_w: 1.0,
             border: .Some(border_subtle()),
             radius: 4.0,
-            pad: ui.Insets.xy(10.0, 2.0),
+            pad: ui.Insets.xy(12.0, 2.0),
         })
         let field_st = v.style(ui.Style {
             color: .Some(text_primary()),
             font: font_regular(12.5),
         })
-        v.row("search_box", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: search_frame }) { mut v =>
+        v.row("search_box", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0, style: search_frame }) { mut v =>
             v.field(
                 "search_input",
                 s.i18n.t("search.placeholder"),
                 s.search_query,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st },
                 |move q| Msg.SetSearch { query: move q },
             )
             if !s.search_query.is_empty() {
@@ -1219,25 +1671,20 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
+        // Unit Switcher (available directly in Simple Mode as well!)
+        let unit_lbl = match s.size_unit {
+            .Auto => s.i18n.t("units.auto")
+            .Tb => "TB"
+            .Gb => "GB"
+            .Mb => "MB"
+            .Kb => "KB"
+            .B => "B"
+        }
+        draw_secondary_btn(mut v, "hdr_unit", unit_lbl, !(s.size_unit is .Auto), false, .CycleUnit)
+
         // Map Toggle Button (Explorer)
         if s.active_tab is .Explorer {
-            let map_on = s.treemap_opts.visible
-            let map_st = v.style(ui.Style {
-                bg: if map_on { .Some(bg_elevated()) } else { .None },
-                hover_bg: .Some(bg_hover()),
-                border_w: 1.0,
-                border: .Some(if map_on { border_accent() } else { border_subtle() }),
-                radius: 4.0,
-                pad: ui.Insets.xy(10.0, 5.0),
-            })
-            let map_txt = v.style(ui.Style {
-                color: .Some(if map_on { text_primary() } else { text_secondary() }),
-                font: font_btn(12.0, map_on),
-            })
-            v.row("map_btn", ui.Box { w: .Fixed { pt: 68.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: map_st }) { mut v =>
-                v.on_click(.ToggleTreemap)
-                v.text("mt", s.i18n.t("treemap.show"), map_txt)
-            }
+            draw_secondary_btn(mut v, "map_btn", s.i18n.t("treemap.show"), s.treemap_opts.visible, false, .ToggleTreemap)
         }
     }
 }
@@ -1253,24 +1700,15 @@ priv fn draw_advanced_strip(s: AppState, mut v: ui.View<Msg>) {
         draw_chip(mut v, "m_fl", s.i18n.t("mode.files"), s.display_mode is .FileCount, .SetDisplayMode { mode: .FileCount })
         draw_chip(mut v, "m_pc", s.i18n.t("mode.percent"), s.display_mode is .Percent, .SetDisplayMode { mode: .Percent })
 
-        v.rect("ad1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
+        v.rect("ad1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
 
-        let unit_lbl = match s.size_unit {
-            .Auto => s.i18n.t("units.auto")
-            .Tb => "TB"
-            .Gb => "GB"
-            .Mb => "MB"
-            .Kb => "KB"
-            .B => "B"
-        }
-        draw_chip(mut v, "unit_c", unit_lbl, false, .CycleUnit)
         draw_chip(mut v, "ex1", "L1", false, .ExpandLevel { level: 1u64 })
         draw_chip(mut v, "ex2", "L2", false, .ExpandLevel { level: 2u64 })
         draw_chip(mut v, "ex3", "L3", false, .ExpandLevel { level: 3u64 })
         draw_chip(mut v, "ex_all", if s.i18n.locale is .De { "Alle +" } else { "All +" }, false, .ExpandAll)
         draw_chip(mut v, "ex_col", if s.i18n.locale is .De { "Alle −" } else { "All −" }, false, .CollapseAll)
 
-        v.rect("ad2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
+        v.rect("ad2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
 
         let flt_on = s.filter_drawer_open || !s.filter_pattern.trim().is_empty() || s.hide_empty
         draw_chip(mut v, "flt_btn", s.i18n.t("nav.filter"), flt_on, .ToggleFilterDrawer)
@@ -1288,41 +1726,46 @@ priv fn draw_advanced_strip(s: AppState, mut v: ui.View<Msg>) {
 priv fn draw_filter_drawer(s: AppState, mut v: ui.View<Msg>) {
     let drw_st = v.style(ui.Style { bg: .Some(bg_elevated()), pad: ui.Insets.xy(16.0, 8.0) })
     let title_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_mono(11.5) })
-    let input_box = v.style(ui.Style { bg: .Some(bg_input()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, pad: ui.Insets.xy(8.0, 2.0) })
+    let err_st = v.style(ui.Style { color: .Some(amber_warn()), font: font_regular(11.5) })
+    let input_box = v.style(ui.Style { bg: .Some(bg_input()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, pad: ui.Insets.xy(10.0, 2.0) })
     let field_st = v.style(ui.Style { color: .Some(text_primary()), font: font_mono(12.0) })
     v.row("flt_drawer", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, style: drw_st }) { mut v =>
         v.text("ft", s.i18n.t("filter.title"), title_st)
-        v.row("fbox", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 28.0 }, align: .Center, style: input_box }) { mut v =>
+        v.row("fbox", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 36.0 }, align: .Center, style: input_box }) { mut v =>
             v.field(
                 "flt_in",
                 s.i18n.t("filter.patternHint"),
                 s.filter_pattern,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style: field_st },
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
                 |move t| Msg.SetFilterPattern { text: move t },
             )
         }
         draw_chip(mut v, "hide_e", s.i18n.t("filter.hideEmpty"), s.hide_empty, .ToggleHideEmpty)
         draw_chip(mut v, "flt_clr", s.i18n.t("filter.clear"), false, .ClearFilter)
+        if !s.filter_error.is_empty() {
+            v.text("ferr", s.filter_error, err_st)
+        }
     }
     v.rect("flt_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
 }
 
+/// Compact Toolbar Chip (strict 2:1 horizontal-to-vertical padding: 14x7, 44px touch-friendly height, 6 states).
 priv fn draw_chip(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
-    let pad_x: f32 = if label.len() <= 3u64 { 12.0 } else { 9.0 }
     let st = v.style(ui.Style {
         bg: if active { .Some(bg_selected()) } else { .Some(bg_elevated()) },
         hover_bg: .Some(bg_hover()),
-        border_w: 1.0,
-        border: .Some(if active { border_accent() } else { border_subtle() }),
+        pressed_bg: .Some(bg_pressed()),
+        border_w: if active { 1.5 } else { 1.0 },
+        border: .Some(if active { focus_ring() } else { border_subtle() }),
         radius: 4.0,
-        pad: ui.Insets.xy(pad_x, 4.0),
+        pad: ui.Insets.xy(14.0, 7.0),
     })
     let txt = v.style(ui.Style {
         color: .Some(if active { text_primary() } else { text_secondary() }),
         font: font_btn(11.5, active),
     })
-    let disp = if label.len() == 2u64 { " ${label} " } else { label.clone() }
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    let disp = if label.len() <= 2u64 { " ${label} " } else { label.clone() }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.text("t", disp, txt)
     }
@@ -1331,18 +1774,18 @@ priv fn draw_chip(mut v: ui.View<Msg>, key: str, label: str, active: bool, move 
 priv fn draw_switch_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
     let lbl_st = v.style(ui.Style { color: .Some(if on { text_primary() } else { text_body() }), font: font_regular(13.0) })
     let sw_track = v.style(ui.Style {
-        bg: .Some(if on { crimson_primary() } else { bg_input() }),
+        bg: .Some(if on { crimson_cta() } else { bg_input() }),
         border_w: if on { 0.0 } else { 1.0 },
         border: .Some(border_strong()),
         radius: 10.0,
         pad: ui.Insets.all(2.0),
     })
     let sw_knob = v.style(ui.Style {
-        bg: .Some(if on { ink_on_red() } else { text_secondary() }),
+        bg: .Some(if on { ink_on_cta() } else { text_secondary() }),
         radius: 8.0,
     })
-    let row_st = v.style(ui.Style { hover_bg: .Some(bg_hover()), radius: 4.0, pad: ui.Insets.xy(6.0, 4.0) })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: row_st }) { mut v =>
+    let row_st = v.style(ui.Style { hover_bg: .Some(bg_hover()), pressed_bg: .Some(bg_pressed()), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: row_st }) { mut v =>
         v.on_click(move msg)
         v.text("lbl", label, lbl_st)
         v.space()
@@ -1370,18 +1813,13 @@ priv fn draw_admin_banner(s: AppState, mut v: ui.View<Msg>) {
     })
     let warn_st = v.style(ui.Style { color: .Some(amber_warn()), font: font_mono(12.0) })
     let txt_st = v.style(ui.Style { color: .Some(text_primary()), font: font_regular(12.5) })
-    let cta_st = v.style(ui.Style { bg: .Some(crimson_primary()), hover_bg: .Some(scarlet_bright()), radius: 4.0, pad: ui.Insets.xy(12.0, 5.0) })
-    let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.0) })
 
     v.row("adm_ban", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, style: ban_st }) { mut v =>
         v.text("ai", "!", warn_st)
         v.text("at", s.i18n.tp("admin.bannerText", denied), txt_st)
         v.space()
-        v.row("adm_cta", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: cta_st }) { mut v =>
-            v.on_click(.RestartAsAdmin)
-            v.text("act", s.i18n.t("admin.restartNow"), cta_txt)
-        }
-        draw_chip(mut v, "adm_err", s.i18n.t("admin.viewErrors"), false, .OpenErrors)
+        draw_primary_btn(mut v, "adm_cta", s.i18n.t("admin.restartNow"), 44.0, false, false, false, .RestartAsAdmin)
+        draw_secondary_btn(mut v, "adm_err", s.i18n.t("admin.viewErrors"), false, false, .OpenErrors)
         draw_chip(mut v, "adm_x", "×", false, .DismissAdminBanner)
     }
 }
@@ -1399,7 +1837,7 @@ priv fn draw_context_bar(s: AppState, mut v: ui.View<Msg>) {
     })
     let name_st = v.style(ui.Style { color: .Some(text_primary()), font: font_mono(12.0) })
     v.row("ctx_bar", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
-        v.text("cn", truncate_ellipsis(node.name, 28u64), name_st)
+        v.text("cn", truncate_ellipsis(node.name, 26u64), name_st)
         v.space()
         draw_chip(mut v, "cx_exp", s.i18n.t("context.openExplorer"), false, .OpenExplorerPath { path: node.path.clone(), is_dir: node.is_dir })
         draw_chip(mut v, "cx_cpy", s.i18n.t("context.copyPath"), false, .CopyPath { path: node.path.clone() })
@@ -1416,15 +1854,21 @@ priv fn draw_context_bar(s: AppState, mut v: ui.View<Msg>) {
 
 priv fn draw_explorer_tab(s: AppState, mut v: ui.View<Msg>) {
     let show_tm = s.treemap_opts.visible
+    let content_w = if s.win_w > 340.0 { s.win_w - 278.0 } else { 960.0 }
+    let right_w = content_w * 0.36
+    let tm_right_w = if right_w < 320.0 { 320.0 } else if right_w > 480.0 { 480.0 } else { right_w }
+    let bot_h = s.win_h * 0.30
+    let tm_bot_h = if bot_h < 200.0 { 200.0 } else if bot_h > 320.0 { 320.0 } else { bot_h }
+
     if show_tm && s.treemap_opts.dock is .Right {
         v.row("exp_split", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
             draw_tree_table(s, mut v)
-            draw_treemap_panel(s, mut v, 390.0, 560.0)
+            draw_treemap_panel(s, mut v, tm_right_w, s.win_h - 210.0)
         }
     } else if show_tm && s.treemap_opts.dock is .Bottom {
         v.col("exp_vsplit", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
             draw_tree_table(s, mut v)
-            draw_treemap_panel(s, mut v, 1020.0, 260.0)
+            draw_treemap_panel(s, mut v, content_w - 4.0, tm_bot_h)
         }
     } else {
         draw_tree_table(s, mut v)
@@ -1432,7 +1876,8 @@ priv fn draw_explorer_tab(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
-    let rows = build_visible_rows(s)
+    let loc = s.i18n.locale
+    let (rows, total_rows) = build_visible_rows(s)
     let right_map_open = s.treemap_opts.visible && (s.treemap_opts.dock is .Right)
     let cols = if !s.advanced_mode {
         simple_columns()
@@ -1441,7 +1886,7 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
     } else {
         advanced_columns()
     }
-    let row_h: f32 = if s.spacious { 34.0 } else { 30.0 }
+    let row_h: f32 = if s.spacious { 36.0 } else { 30.0 }
     let total_scan: u64 = if s.tree.root_id is .Some(r) && r < s.metrics.len() {
         if s.display_mode is .Allocated { s.metrics[r].allocated } else { s.metrics[r].size }
     } else {
@@ -1465,16 +1910,28 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
             draw_scanning_live_panel(s, mut v)
             return
         }
+        // Actionable Empty States (never dead-end copy)
         if rows.is_empty() && !s.search_query.trim().is_empty() {
             let empty_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(13.5) })
-            let clr_st = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 4.0, pad: ui.Insets.xy(14.0, 7.0) })
-            let clr_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
-            v.col("empty_s", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+            v.col("empty_s", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
                 v.text("et", s.i18n.tf1("search.noMatches", "query", s.search_query.trim()), empty_st)
-                v.row("eb", ui.Box { w: .Hug, h: .Hug, style: clr_st }) { mut v =>
-                    v.on_click(.ClearSearch)
-                    v.text("ebl", s.i18n.t("search.clear"), clr_txt)
-                }
+                draw_primary_btn(mut v, "eb", s.i18n.t("search.clear"), 44.0, false, false, false, .ClearSearch)
+            }
+            return
+        }
+        if rows.is_empty() && (!s.filter_pattern.trim().is_empty() || s.hide_empty) {
+            let empty_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(13.5) })
+            v.col("empty_f", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                v.text("et", s.i18n.t("explorer.emptyFiltered"), empty_st)
+                draw_primary_btn(mut v, "ef", s.i18n.t("explorer.resetFilter"), 44.0, false, false, false, .ClearFilter)
+            }
+            return
+        }
+        if rows.is_empty() {
+            let empty_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(13.5) })
+            v.col("empty_0", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                v.text("et", s.i18n.t("explorer.emptyNoScan"), empty_st)
+                draw_primary_btn(mut v, "e0", s.i18n.t("nav.scan"), 48.0, false, false, false, .PickScanFolder)
             }
             return
         }
@@ -1514,7 +1971,7 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
         }
         v.rect("th_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
 
-        // Scrollable Rows
+        // Scrollable Rows with Load-More Pagination
         v.scroll("tree_rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let norm_txt = v.style(ui.Style { color: .Some(text_body()), font: font_regular(13.0) })
             let bold_txt = v.style(ui.Style { color: .Some(text_primary()), font: font_semibold(13.0) })
@@ -1526,8 +1983,7 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
             let track_st = v.style(ui.Style { bg: .Some(bar_track()), radius: 2.0, clip_children: true })
             let row_line = v.style(ui.Style { bg: .Some(ui.Color.srgb(26u8, 24u8, 23u8, 1.0)) })
 
-            let render_cap: u64 = if rows.len() < 300u64 { rows.len() } else { 300u64 }
-            for ri in 0..render_cap {
+            for ri in 0..rows.len() {
                 let row = rows[ri]
                 let my_val = match s.display_mode {
                     .Allocated => row.allocated
@@ -1562,7 +2018,6 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
                             v.on_right_click(.OpenContextFor { id: row.node_id })
                         }
 
-                        // Name Cell with Indent + Chevron + 3-Color Restraint Swatch + Clipped Name
                         let indent = (row.depth.to_f32()) * 16.0
                         let icon_col = if row.is_file_group {
                             text_muted()
@@ -1575,8 +2030,8 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
                         }
                         let icon_st = v.style(ui.Style { bg: .Some(icon_col), radius: 2.0 })
                         let name_st = if row.is_file_group { muted_txt } else if is_large { bold_txt } else { norm_txt }
-
                         let nm_clip = v.style(ui.Style { clip_children: true })
+
                         v.row("nm", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, style: nm_clip }) { mut v =>
                             if indent > 0.0 {
                                 v.rect("ind", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: 1.0 } })
@@ -1593,7 +2048,7 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
                             v.text("lb", truncate_ellipsis(row.name, 34u64), name_st)
                         }
 
-                        // Metric Columns
+                        // Complete Metric Columns (zero missing "-" placeholders)
                         for ci in 0..cols.len() {
                             let col = cols[ci]
                             let cw = column_width(col)
@@ -1611,21 +2066,28 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
                                         }
                                     }
                                     v.row("ptb", ui.Box { w: .Fixed { pt: 58.0 }, h: .Fill, align: .Center, justify: .End }) { mut v =>
-                                        v.text("pt", format_percent(pct_parent), if pct_parent >= 15.0 { val_pri } else { val_sec })
+                                        v.text("pt", format_percent_loc(pct_parent, loc), if pct_parent >= 15.0 { val_pri } else { val_sec })
                                     }
                                 }
                             } else {
                                 let val_s = match col {
-                                    .Allocated => format_size(row.allocated, s.size_unit, s.decimals)
-                                    .Size => format_size(row.size, s.size_unit, s.decimals)
-                                    .Files => format_count(row.files)
-                                    .Folders => format_count(row.folders)
+                                    .Allocated => format_size_loc(row.allocated, s.size_unit, s.decimals, loc)
+                                    .Size => format_size_loc(row.size, s.size_unit, s.decimals, loc)
+                                    .Files => format_count_loc(row.files, loc)
+                                    .Folders => format_count_loc(row.folders, loc)
                                     .Modified => format_date_from_epoch(row.modified_sec)
-                                    _ => "-"
+                                    .Compression => format_percent_loc(comp_pct(row.size, row.allocated), loc)
+                                    .Attributes => row.attr_string.clone()
+                                    .FileType => truncate_ellipsis(row.file_type, 13u64)
+                                    .AvgSize => format_size_loc(avg_file_size(row.size, row.files), s.size_unit, s.decimals, loc)
+                                    .DirLevel => "${row.depth}"
+                                    .PathLen => format_count_loc(row.path_len, loc)
+                                    .Optical => format_size_loc(row.optical_size, s.size_unit, s.decimals, loc)
+                                    _ => ""
                                 }
                                 let st = match col {
-                                    .Allocated | .Size => val_pri
-                                    .Modified => val_left
+                                    .Allocated | .Size | .Optical | .AvgSize => val_pri
+                                    .Modified | .Attributes | .FileType => val_left
                                     _ => val_sec
                                 }
                                 v.row_at("cc", ci, ui.Box {
@@ -1643,11 +2105,19 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
                     v.rect("hl", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: row_line })
                 }
             }
-            if rows.len() > render_cap {
-                let more = rows.len() - render_cap
-                let more_st = v.style(ui.Style { color: .Some(text_muted()), font: font_mono(11.5) })
-                v.row("more_rows", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.text("mt", "+ ${format_count(more)} …", more_st)
+
+            if total_rows > rows.len() {
+                let remaining = total_rows - rows.len()
+                let step = if remaining < 300u64 { remaining } else { 300u64 }
+                let more_lbl = s.i18n.tf2(
+                    "explorer.loadMore",
+                    "count",
+                    format_count_loc(step, loc),
+                    "remaining",
+                    format_count_loc(remaining, loc),
+                )
+                v.row("more_rows", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, align: .Center, justify: .Center }) { mut v =>
+                    draw_secondary_btn(mut v, "load_more_btn", more_lbl, false, false, .LoadMoreRows)
                 }
             }
         }
@@ -1655,6 +2125,7 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let prog = compute_scan_progress(
         s.scan_prog_allocated,
         s.scan_prog_files,
@@ -1665,16 +2136,16 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
         s.scan_anim_ms / 16u64,
     )
     let anim_ms = if s.scan_anim_ms > s.scan_prog_elapsed_ms { s.scan_anim_ms } else { s.scan_prog_elapsed_ms }
+    let bar_full = if s.win_w > 760.0 { s.win_w - 720.0 } else { 420.0 }
+    let bar_cap = if bar_full < 300.0 { 300.0 } else if bar_full > 720.0 { 720.0 } else { bar_full }
 
     v.stack("scan_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        // Layer 1: High-detail filigree crimson roots growing upward from the bottom edge
         v.col("roots_bg", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.canvas_static("blood_roots", ui.Size { w: 740.0, h: 680.0 }) { mut c =>
                 paint_blood_roots(mut c, prog, anim_ms)
             }
         }
 
-        // Layer 1b: Seamless hardware vertical fade-to-black veil toward the top
         let fade_veil = v.style(ui.Style {
             gradient: .Some(ui.Gradient {
                 from: bg_panel(),
@@ -1695,41 +2166,34 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
             v.rect("glow_bot", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, style: base_glow })
         }
 
-        // Layer 2: Crisp Semi-Translucent Scan HUD + Anchored Folder Preview Table
         v.col("scan_fg", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let hdr_pad = v.style(ui.Style { bg: .Some(ui.Color.srgb(15u8, 15u8, 15u8, 0.92)), pad: ui.Insets.xy(16.0, 14.0) })
             let title_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(15.5) })
             let pct_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_mono(12.5) })
             let stat_st = v.style(ui.Style { color: .Some(text_body()), font: font_mono(11.5) })
             let path_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(11.5) })
-            let stop_st = v.style(ui.Style { bg: .Some(crimson_primary()), hover_bg: .Some(scarlet_bright()), radius: 4.0, pad: ui.Insets.xy(14.0, 6.0) })
-            let stop_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_btn_bold(12.0) })
             let bar_bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(30u8, 24u8, 26u8, 0.92)), radius: 2.0, clip_children: true })
             let bar_fill = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 2.0 })
-            let pct_disp = format_percent((prog * 100.0).to_f64())
-            let bar_w = 640.0 * prog
-            let clamped_bw = if bar_w < 16.0 { 16.0 } else if bar_w > 640.0 { 640.0 } else { bar_w }
+            let pct_disp = format_percent_loc((prog * 100.0).to_f64(), loc)
+            let bar_w = bar_cap * prog
+            let clamped_bw = if bar_w < 16.0 { 16.0 } else if bar_w > bar_cap { bar_cap } else { bar_w }
 
             v.col("scan_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: hdr_pad }) { mut v =>
                 v.row("sh1", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                     v.text("st", s.i18n.tf1("status.scanning", "path", truncate_ellipsis(leaf_name(s.tree.root_path), 28u64)), title_st)
                     v.text("spct", pct_disp, pct_st)
                     v.space()
-                    v.row("stop_b", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: stop_st }) { mut v =>
-                        v.on_click(.StopScan)
-                        v.text("sbt", s.i18n.t("nav.stop"), stop_txt)
-                    }
+                    draw_primary_btn(mut v, "stop_b", s.i18n.t("nav.stop"), 44.0, false, false, true, .StopScan)
                 }
-                v.row("prog_bar", ui.Box { w: .Fixed { pt: 640.0 }, h: .Fixed { pt: 2.5 }, style: bar_bg }) { mut v =>
-                    v.rect("prog_fill", ui.Box { w: .Fixed { pt: clamped_bw }, h: .Fixed { pt: 2.5 }, style: bar_fill })
+                v.row("prog_bar", ui.Box { w: .Fixed { pt: bar_cap }, h: .Fixed { pt: 3.0 }, style: bar_bg }) { mut v =>
+                    v.rect("prog_fill", ui.Box { w: .Fixed { pt: clamped_bw }, h: .Fixed { pt: 3.0 }, style: bar_fill })
                 }
-                let summary = "${format_size(s.scan_prog_allocated, s.size_unit, s.decimals)}  ·  ${s.i18n.tf2("status.filesFolders", "files", format_count(s.scan_prog_files), "folders", format_count(s.scan_prog_folders))}  ·  ${s.i18n.tf1("status.elapsed", "ms", format_count(s.scan_prog_elapsed_ms))}"
+                let summary = "${format_size_loc(s.scan_prog_allocated, s.size_unit, s.decimals, loc)}  ·  ${s.i18n.tf2("status.filesFolders", "files", format_count_loc(s.scan_prog_files, loc), "folders", format_count_loc(s.scan_prog_folders, loc))}  ·  ${s.i18n.tf1("status.elapsed", "ms", format_count_loc(s.scan_prog_elapsed_ms, loc))}"
                 v.text("ss", summary, stat_st)
                 v.text("sp", truncate_ellipsis(s.scan_prog_path, 86u64), path_st)
             }
             v.rect("sh_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
 
-            // Anchored column header for live preview list
             let ph_bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(18u8, 17u8, 17u8, 0.85)), pad: ui.Insets.xy(14.0, 0.0) })
             let ph_txt = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
             v.row("prev_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0, style: ph_bg }) { mut v =>
@@ -1740,7 +2204,6 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
             }
             v.rect("ph_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
 
-            // Live top-level folder preview floating over the black-faded filigree roots
             let name_st = v.style(ui.Style { color: .Some(text_primary()), font: font_regular(13.0) })
             let val_pri = v.style(ui.Style { color: .Some(text_primary()), font: font_mono_right(11.5) })
             let val_sec = v.style(ui.Style { color: .Some(text_secondary()), font: font_mono_right(11.5) })
@@ -1762,7 +2225,7 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
                         v.text("pfn", truncate_ellipsis(pf.name, 38u64), name_st)
                         v.space()
                         v.row("pfa", ui.Box { w: .Fixed { pt: 92.0 }, h: .Hug, justify: .End }) { mut v =>
-                            v.text("pfat", format_size(pf.allocated, s.size_unit, s.decimals), val_pri)
+                            v.text("pfat", format_size_loc(pf.allocated, s.size_unit, s.decimals, loc), val_pri)
                         }
                         v.row("pfb", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 5.0 }, style: track_st }) { mut v =>
                             if fw > 0.0 {
@@ -1770,7 +2233,7 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
                             }
                         }
                         v.row("pfc", ui.Box { w: .Fixed { pt: 78.0 }, h: .Hug, justify: .End }) { mut v =>
-                            v.text("pfct", format_count(pf.files), val_sec)
+                            v.text("pfct", format_count_loc(pf.files, loc), val_sec)
                         }
                     }
                 }
@@ -1779,23 +2242,40 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn hit_test_tiles(tiles: Vec<RenderedTile>, x: f32, y: f32) -> Option<u64> {
+    let i = tiles.len()
+    while i > 0u64 {
+        i -= 1u64
+        let t = tiles[i]
+        if x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canvas_h: f32) {
+    let loc = s.i18n.locale
     let focus = s.treemap_focus ?? (s.tree.root_id ?? 0u64)
     let focus_name = if s.tree.nodes.get_view(focus) is .Some(n) { n.name.clone() } else { "" }
+    let focus_total = if focus < s.metrics.len() {
+        let m = s.metrics[focus]
+        if s.display_mode is .Allocated { m.allocated } else { m.size }
+    } else {
+        0u64
+    }
     let hdr_title = v.style(ui.Style { color: .Some(text_primary()), font: font_display(13.5) })
     let hdr_sub = v.style(ui.Style { color: .Some(text_muted()), font: font_mono(11.5) })
-    let dock_btn = v.style(ui.Style { hover_bg: .Some(bg_hover()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0) })
-    let dock_txt = v.style(ui.Style { color: .Some(text_secondary()), font: font_mono(11.0) })
 
     let box_w: ui.Sizing = if s.treemap_opts.dock is .Right { .Fixed { pt: panel_w } } else { .Fill }
-    let box_h: ui.Sizing = if s.treemap_opts.dock is .Right { .Fill } else { .Fixed { pt: canvas_h + 64.0 } }
+    let box_h: ui.Sizing = if s.treemap_opts.dock is .Right { .Fill } else { .Fixed { pt: canvas_h + 74.0 } }
 
     v.col("tm_col", ui.Box { w: box_w, h: box_h, gap: 6.0 }) { mut v =>
-        // Header Row (minimal in Simple Mode)
+        // Header Row with clear dock label ("Unten andocken" / "Dock Bottom")
         v.row("tm_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
             v.text("tm_t", s.i18n.t("treemap.title"), hdr_title)
             if !focus_name.is_empty() {
-                v.text("tm_f", "/ ${truncate_ellipsis(focus_name, 20u64)}", hdr_sub)
+                v.text("tm_f", "/ ${truncate_ellipsis(focus_name, 16u64)}", hdr_sub)
             }
             v.space()
             if s.tree.root_id != .Some(focus) {
@@ -1805,13 +2285,10 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
                 .Right => s.i18n.t("treemap.dockBottom")
                 .Bottom => s.i18n.t("treemap.dockRight")
             }
-            v.row("tm_dk", ui.Box { w: .Hug, h: .Hug, style: dock_btn }) { mut v =>
-                v.on_click(.ToggleTreemapDock)
-                v.text("dt", dock_lbl, dock_txt)
-            }
+            draw_chip(mut v, "tm_dk", dock_lbl, false, .ToggleTreemapDock)
         }
 
-        // Advanced Treemap Controls (2 crisp rows so labels never clip or disappear)
+        // Advanced Treemap Controls
         if s.advanced_mode {
             let lod_lbl = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
             v.col("tm_adv_wrap", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
@@ -1833,12 +2310,12 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
             }
         }
 
-        // GPU Painted Squarified Treemap Canvas (exact height accounting for active toolbars)
-        let map_w = panel_w - 2.0
-        let extra_bars: f32 = (if s.advanced_mode { 108.0 } else { 0.0 })
-            + (if s.advanced_mode && s.filter_drawer_open { 46.0 } else { 0.0 })
-            + (if s.context_node is .Some(_) { 52.0 } else { 0.0 })
-        let right_h = 676.0 - extra_bars
+        // Dynamic GPU Painted Squarified Treemap Canvas with Real Click / Hover / Double-Click Hit-Testing
+        let map_w = if panel_w > 20.0 { panel_w - 2.0 } else { 320.0 }
+        let extra_bars: f32 = (if s.advanced_mode { 160.0 } else { 0.0 })
+            + (if s.advanced_mode && s.filter_drawer_open { 54.0 } else { 0.0 })
+            + (if s.context_node is .Some(_) { 56.0 } else { 0.0 })
+        let right_h = (s.win_h - 190.0) - extra_bars
         let map_h = if s.treemap_opts.dock is .Right {
             if right_h < 220.0 { 220.0 } else { right_h }
         } else {
@@ -1854,7 +2331,7 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
         })
         v.col("tm_canvas", ui.Box { w: .Fill, h: .Fill, style: map_st }) { mut v =>
             let border_col = ui.Color.srgb(24u8, 22u8, 22u8, 1.0)
-            let sub_col = ui.Color.srgb(235u8, 226u8, 229u8, 0.85)
+            let sub_col = ui.Color.srgb(235u8, 226u8, 229u8, 0.88)
             for ti in 0..tiles.len() {
                 let tile = tiles[ti]
                 let gap: f32 = if tile.w > 8.0 && tile.h > 8.0 { 1.5 } else { 0.5 }
@@ -1864,13 +2341,14 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
                 let rh = tile.h - gap * 2.0
                 if rw < 2.0 || rh < 2.0 { continue }
                 let is_sel = tile.node_id is .Some(_) && tile.node_id == s.selected_node
+                let is_hov = s.treemap_hover_idx == .Some(ti)
                 let rad: f32 = if rw > 14.0 && rh > 14.0 { 2.5 } else { 1.0 }
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect { x: rx, y: ry, w: rw, h: rh },
                     fill: tile.color,
                     radius: rad,
-                    border_w: if is_sel { 2.0 } else { 0.7 },
-                    border_color: if is_sel { scarlet_bright() } else { border_col },
+                    border_w: if is_hov || is_sel { 2.0 } else { 0.7 },
+                    border_color: if is_hov { text_primary() } else if is_sel { scarlet_bright() } else { border_col },
                 })
                 if s.treemap_opts.show_labels && rw > 54.0 && rh > 22.0 {
                     let max_ch = ((rw - 12.0) / 6.8).to_u64()
@@ -1884,7 +2362,7 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
                             },
                         )
                         if rh > 38.0 && rw > 62.0 {
-                            let sz_s = format_size(tile.size_bytes, s.size_unit, s.decimals)
+                            let sz_s = format_size_loc(tile.size_bytes, s.size_unit, s.decimals, loc)
                             let _ = v.paint_text(
                                 truncate_ellipsis(sz_s, max_ch),
                                 ui.PaintText {
@@ -1897,18 +2375,101 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
                     }
                 }
             }
-        }
 
-        // Compact 1-Line Localized Legend
+            // Interactive Hover Tooltip Overlay (auto-clamped inside canvas bounds)
+            if s.treemap_hover_idx is .Some(hi) && hi < tiles.len() {
+                let ht = tiles[hi]
+                let pct = if focus_total > 0u64 { (ht.size_bytes.to_f64() / focus_total.to_f64()) * 100.0 } else { 0.0 }
+                let tip_w: f32 = 264.0
+                let tip_h: f32 = 60.0
+                let raw_tx = s.treemap_hover_x + 12.0
+                let raw_ty = s.treemap_hover_y + 12.0
+                let tx = if raw_tx + tip_w > map_w - 6.0 {
+                    let alt = s.treemap_hover_x - tip_w - 10.0
+                    if alt < 6.0 { 6.0 } else { alt }
+                } else if raw_tx < 6.0 {
+                    6.0
+                } else {
+                    raw_tx
+                }
+                let ty = if raw_ty + tip_h > map_h - 6.0 {
+                    let alt = s.treemap_hover_y - tip_h - 10.0
+                    if alt < 6.0 { 6.0 } else { alt }
+                } else if raw_ty < 6.0 {
+                    6.0
+                } else {
+                    raw_ty
+                }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: tx, y: ty, w: tip_w, h: tip_h },
+                    fill: ui.Color.srgb(12u8, 11u8, 11u8, 0.96),
+                    radius: 4.0,
+                    border_w: 1.2,
+                    border_color: border_accent(),
+                })
+                let _ = v.paint_text(
+                    truncate_ellipsis(ht.label, 32u64),
+                    ui.PaintText {
+                        at: ui.Rect { x: tx + 10.0, y: ty + 7.0, w: tip_w - 20.0, h: 16.0 },
+                        color: text_primary(),
+                        font: font_semibold(11.5),
+                    },
+                )
+                let meta_line = "${format_size_loc(ht.size_bytes, s.size_unit, s.decimals, loc)}  ·  ${format_percent_loc(pct, loc)}"
+                let _ = v.paint_text(
+                    meta_line,
+                    ui.PaintText {
+                        at: ui.Rect { x: tx + 10.0, y: ty + 25.0, w: tip_w - 20.0, h: 15.0 },
+                        color: scarlet_bright(),
+                        font: font_mono(11.0),
+                    },
+                )
+                let _ = v.paint_text(
+                    truncate_ellipsis(s.i18n.t("treemap.hoverHint"), 42u64),
+                    ui.PaintText {
+                        at: ui.Rect { x: tx + 10.0, y: ty + 42.0, w: tip_w - 20.0, h: 13.0 },
+                        color: text_muted(),
+                        font: font_regular(9.5),
+                    },
+                )
+            }
+        }
+        v.on_input(|move ev| {
+            match ev.kind {
+                .Move => {
+                    let hit = hit_test_tiles(tiles, ev.x, ev.y)
+                    .Send(Msg.TreemapHover { idx: hit, x: ev.x, y: ev.y })
+                }
+                .Leave => .Send(.TreemapLeave)
+                .Down { button, clicks } => {
+                    if button is .Left {
+                        if hit_test_tiles(tiles, ev.x, ev.y) is .Some(hi) && hi < tiles.len() {
+                            if tiles[hi].node_id is .Some(nid) {
+                                return .Send(Msg.TreemapTileClick {
+                                    id: nid,
+                                    is_dir: tiles[hi].is_dir,
+                                    double_click: clicks >= 2u32,
+                                })
+                            }
+                        }
+                    }
+                    .Pass
+                }
+                _ => .Pass
+            }
+        })
+
+        // Complete 7-Category Localized Legend (including Other / Sonstige with clean spacing)
         if s.treemap_opts.show_legend {
             let leg_txt = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(10.0) })
-            v.row("tm_leg", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("tm_leg", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                 draw_legend_dot(mut v, "lg1", s.i18n.t("treemap.catBinaries"), category_color("exe", 0u32), leg_txt)
                 draw_legend_dot(mut v, "lg2", s.i18n.t("treemap.catMedia"), category_color("mp4", 0u32), leg_txt)
                 draw_legend_dot(mut v, "lg3", s.i18n.t("treemap.catImages"), category_color("png", 0u32), leg_txt)
                 draw_legend_dot(mut v, "lg4", s.i18n.t("treemap.catArchives"), category_color("zip", 0u32), leg_txt)
                 draw_legend_dot(mut v, "lg5", s.i18n.t("treemap.catCode"), category_color("blood", 0u32), leg_txt)
                 draw_legend_dot(mut v, "lg6", s.i18n.t("treemap.catDocs"), category_color("pdf", 0u32), leg_txt)
+                draw_legend_dot(mut v, "lg7", s.i18n.t("treemap.catOther"), category_color("bin", 0u32), leg_txt)
             }
         }
     }
@@ -1916,19 +2477,23 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
 
 priv fn draw_legend_dot(mut v: ui.View<Msg>, key: str, label: str, col: ui.Color, txt_st: ui.StyleId) {
     let dot_st = v.style(ui.Style { bg: .Some(col), radius: 3.5 })
-    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
         v.rect("d", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
         v.text("l", label, txt_st)
     }
 }
 
 priv fn draw_top_files_tab(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let hdr_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(17.5) })
     v.text("tf_hdr", s.i18n.t("analytics.topFilesTitle"), hdr_st)
 
     if s.analytics.top_files.is_empty() {
-        let mut_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(13.0) })
-        v.text("tf_emp", s.i18n.t("analytics.topFilesEmpty"), mut_st)
+        let mut_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(13.5) })
+        v.col("tf_emp_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+            v.text("tf_emp", s.i18n.t("analytics.topFilesEmpty"), mut_st)
+            draw_primary_btn(mut v, "tf_cta", s.i18n.t("nav.scan"), 48.0, false, false, false, .PickScanFolder)
+        }
         return
     }
 
@@ -1936,8 +2501,8 @@ priv fn draw_top_files_tab(s: AppState, mut v: ui.View<Msg>) {
     let max_sz = if use_alloc { s.analytics.top_files[0u64].allocated } else { s.analytics.top_files[0u64].size }
     let denom = if max_sz > 0u64 { max_sz } else { 1u64 }
     let panel_st = v.style(ui.Style { bg: .Some(bg_panel()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, clip_children: true })
-    let stamp_box = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 2.0, pad: ui.Insets.xy(5.0, 2.0) })
-    let stamp_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_mono(10.5) })
+    let stamp_box = v.style(ui.Style { bg: .Some(crimson_cta()), radius: 2.0, pad: ui.Insets.xy(6.0, 2.0) })
+    let stamp_txt = v.style(ui.Style { color: .Some(ink_on_cta()), font: font_mono(10.5) })
     let rank_txt = v.style(ui.Style { color: .Some(text_muted()), font: font_mono(11.5) })
     let name_st = v.style(ui.Style { color: .Some(text_primary()), font: font_semibold(12.5) })
     let path_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(11.5) })
@@ -1970,7 +2535,7 @@ priv fn draw_top_files_tab(s: AppState, mut v: ui.View<Msg>) {
                 })
                 let rnum = rank + 1u64
                 let rlabel = if rnum < 10u64 { "#0${rnum}" } else { "#${rnum}" }
-                let fill_w = (120.0 * ratio)
+                let fill_w = 120.0 * ratio
                 let fw = if fill_w < 3.0 { 3.0 } else if fill_w > 120.0 { 120.0 } else { fill_w }
                 let fill_st = v.style(ui.Style { bg: .Some(if rank < 3u64 { scarlet_bright() } else { crimson_primary() }), radius: 2.0 })
                 let pdir = parent_dir_path(entry.path) ?? ""
@@ -1994,7 +2559,7 @@ priv fn draw_top_files_tab(s: AppState, mut v: ui.View<Msg>) {
                         v.text("ptt", truncate_ellipsis(pdir, 64u64), path_st)
                     }
                     v.row("sz", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .End }) { mut v =>
-                        v.text("szt", format_size(shown, s.size_unit, s.decimals), if rank < 3u64 { sz_hi } else { sz_norm })
+                        v.text("szt", format_size_loc(shown, s.size_unit, s.decimals, loc), if rank < 3u64 { sz_hi } else { sz_norm })
                     }
                     v.row("br", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
                         v.rect("bf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 6.0 }, style: fill_st })
@@ -2006,11 +2571,24 @@ priv fn draw_top_files_tab(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_file_types_tab(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let hdr_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(17.5) })
     v.text("ft_hdr", s.i18n.t("analytics.fileTypesTitle"), hdr_st)
 
+    if s.analytics.file_types.is_empty() {
+        let mut_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(13.5) })
+        v.col("ft_emp_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+            v.text("ft_emp", s.i18n.t("analytics.fileTypesEmpty"), mut_st)
+            draw_primary_btn(mut v, "ft_cta", s.i18n.t("nav.scan"), 48.0, false, false, false, .PickScanFolder)
+        }
+        return
+    }
+
     let max_sz = if s.analytics.file_types.get_view(0u64) is .Some(f) { f.total_size } else { 1u64 }
     let denom = if max_sz > 0u64 { max_sz } else { 1u64 }
+    // Dynamic responsive bar width based on live window width
+    let avail_bar = s.win_w - 780.0
+    let bar_max = if avail_bar < 140.0 { 140.0 } else if avail_bar > 680.0 { 680.0 } else { avail_bar }
     let panel_st = v.style(ui.Style { bg: .Some(bg_panel()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, clip_children: true })
     let hdr_bg = v.style(ui.Style { bg: .Some(bg_elevated()), pad: ui.Insets.xy(14.0, 0.0) })
     let th_txt = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
@@ -2041,15 +2619,14 @@ priv fn draw_file_types_tab(s: AppState, mut v: ui.View<Msg>) {
                 let fill_st = v.style(ui.Style { bg: .Some(col), radius: 2.0 })
                 let row_st = v.style(ui.Style { bg: .Some(if idx % 2u64 == 1u64 { bg_row_alt() } else { bg_panel() }), pad: ui.Insets.xy(14.0, 0.0) })
                 let ratio = (st.total_size.to_f64() / denom.to_f64()).to_f32()
-                let bar_max: f32 = 520.0
                 let fw = if bar_max * ratio < 3.0 { 3.0 } else if bar_max * ratio > bar_max { bar_max } else { bar_max * ratio }
 
                 v.row_at("ftr", idx, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 14.0, style: row_st }) { mut v =>
                     v.rect("dt", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
                     v.row("ex", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug }) { mut v => v.text("et", truncate_ellipsis(lbl, 16u64), ext_st) }
-                    v.row("sz", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .End }) { mut v => v.text("st", format_size(st.total_size, s.size_unit, s.decimals), sz_st) }
-                    v.row("pc", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, justify: .End }) { mut v => v.text("pt", format_percent(st.share_pct), pct_st) }
-                    v.row("cn", ui.Box { w: .Fixed { pt: 112.0 }, h: .Hug, justify: .End }) { mut v => v.text("ct", s.i18n.tf1("analytics.filesUnit", "count", format_count(st.file_count)), cnt_st) }
+                    v.row("sz", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .End }) { mut v => v.text("st", format_size_loc(st.total_size, s.size_unit, s.decimals, loc), sz_st) }
+                    v.row("pc", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, justify: .End }) { mut v => v.text("pt", format_percent_loc(st.share_pct, loc), pct_st) }
+                    v.row("cn", ui.Box { w: .Fixed { pt: 112.0 }, h: .Hug, justify: .End }) { mut v => v.text("ct", s.i18n.tf1("analytics.filesUnit", "count", format_count_loc(st.file_count, loc)), cnt_st) }
                     v.row("br", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
                         v.rect("bf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 6.0 }, style: fill_st })
                     }
@@ -2060,45 +2637,80 @@ priv fn draw_file_types_tab(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_duplicates_tab(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let hdr_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(17.5) })
-    let cta_st = v.style(ui.Style { bg: .Some(crimson_primary()), hover_bg: .Some(scarlet_bright()), radius: 4.0, pad: ui.Insets.xy(14.0, 7.0) })
-    let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
-    let mut_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(13.0) })
+    let mut_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(13.0) })
+    let prog_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_mono(12.0) })
 
     v.row("dup_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
         v.text("dh", s.i18n.t("analytics.duplicatesTitle"), hdr_st)
-        v.row("d_run", ui.Box { w: .Hug, h: .Hug, style: cta_st }) { mut v =>
-            v.on_click(.RunDuplicates)
-            v.text("drt", s.i18n.t("analytics.duplicatesRun"), cta_txt)
+        if s.dup_scanning {
+            draw_primary_btn(mut v, "d_stop", s.i18n.t("analytics.duplicatesStop"), 44.0, false, false, true, .StopDuplicates)
+        } else {
+            draw_primary_btn(mut v, "d_run", s.i18n.t("analytics.duplicatesRun"), 44.0, false, s.scanning, false, .RunDuplicates)
+        }
+        v.space()
+        if s.dup_report is .Some(rep) && !rep.groups.is_empty() {
+            draw_secondary_btn(mut v, "d_csv", s.i18n.t("analytics.exportCsv"), false, false, .ExportDuplicates { fmt: "csv" })
+            draw_secondary_btn(mut v, "d_json", s.i18n.t("analytics.exportJson"), false, false, .ExportDuplicates { fmt: "json" })
         }
     }
 
+    if s.dup_scanning {
+        let ptxt = s.i18n.tf3(
+            "analytics.duplicatesProgress",
+            "done",
+            format_count_loc(s.dup_prog_done, loc),
+            "total",
+            format_count_loc(s.dup_prog_total, loc),
+            "groups",
+            format_count_loc(s.dup_prog_groups, loc),
+        )
+        let ratio = if s.dup_prog_total > 0u64 { (s.dup_prog_done.to_f64() / s.dup_prog_total.to_f64()).to_f32() } else { 0.15 }
+        let bar_w = 420.0 * (if ratio < 0.04 { 0.04 } else if ratio > 1.0 { 1.0 } else { ratio })
+        let track_st = v.style(ui.Style { bg: .Some(bar_track()), radius: 2.0, clip_children: true })
+        let fill_st = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 2.0 })
+        v.col("d_prog_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+            v.text("dp_t", ptxt, prog_st)
+            v.row("dp_tr", ui.Box { w: .Fixed { pt: 420.0 }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                v.rect("dp_fl", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: fill_st })
+            }
+        }
+        return
+    }
+
     let .Some(report) = s.dup_report else {
-        v.text("d_emp", s.i18n.t("analytics.duplicatesEmpty"), mut_st)
+        v.col("d_emp_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+            v.text("d_emp", s.i18n.t("analytics.duplicatesEmpty"), mut_st)
+            draw_primary_btn(mut v, "d_emp_cta", s.i18n.t("analytics.duplicatesRun"), 44.0, false, s.scanning, false, .RunDuplicates)
+        }
         return
     }
     if report.groups.is_empty() {
-        v.text("d_none", s.i18n.t("analytics.duplicatesNone"), mut_st)
+        v.col("d_none_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+            v.text("d_none", s.i18n.t("analytics.duplicatesNone"), mut_st)
+            draw_secondary_btn(mut v, "d_none_cta", s.i18n.t("nav.scan"), false, false, .PickScanFolder)
+        }
         return
     }
 
     let sum_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_semibold(13.0) })
-    v.text("d_sum", s.i18n.tf2("analytics.duplicatesSummary", "groups", format_count(report.groups.len()), "wasted", format_size(report.total_wasted, s.size_unit, s.decimals)), sum_st)
+    v.text("d_sum", s.i18n.tf2("analytics.duplicatesSummary", "groups", format_count_loc(report.groups.len(), loc), "wasted", format_size_loc(report.total_wasted, s.size_unit, s.decimals, loc)), sum_st)
 
     let card_st = v.style(ui.Style { bg: .Some(bg_panel()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, pad: ui.Insets.all(12.0) })
     let sha_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_mono(12.0) })
     let path_st = v.style(ui.Style { color: .Some(text_body()), font: font_regular(12.0) })
 
     v.scroll("dup_list", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-        let cap = if report.groups.len() < 40u64 { report.groups.len() } else { 40u64 }
+        let cap = if report.groups.len() < s.dup_group_limit { report.groups.len() } else { s.dup_group_limit }
         for gi in 0..cap {
             let grp = report.groups[gi]
             v.col_at("dg", gi, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
-                v.text("sh", "SHA-256: ${grp.sha256_short}…  ·  ${format_size(grp.file_size, s.size_unit, s.decimals)} × ${grp.paths.len()}", sha_st)
+                v.text("sh", "SHA-256: ${grp.sha256_short}…  ·  ${format_size_loc(grp.file_size, s.size_unit, s.decimals, loc)} × ${format_count_loc(grp.paths.len(), loc)}", sha_st)
                 for pi in 0..grp.paths.len() {
                     let p = grp.paths[pi]
                     v.row_at("dp", pi, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("dpt", truncate_ellipsis(p, 78u64), path_st)
+                        v.text("dpt", truncate_ellipsis(p, 72u64), path_st)
                         v.space()
                         draw_chip(mut v, "do", s.i18n.t("context.openExplorer"), false, .OpenExplorerPath { path: p.clone(), is_dir: false })
                         draw_chip(mut v, "dd", s.i18n.t("context.recycle"), true, .RequestRecycle { path: p.clone(), name: leaf_name(p), size: grp.file_size, is_dir: false })
@@ -2106,17 +2718,46 @@ priv fn draw_duplicates_tab(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
         }
+        if report.groups.len() > cap {
+            let rem = report.groups.len() - cap
+            let step = if rem < 40u64 { rem } else { 40u64 }
+            let more_lbl = s.i18n.tf2(
+                "analytics.duplicatesLoadMore",
+                "count",
+                format_count_loc(step, loc),
+                "remaining",
+                format_count_loc(rem, loc),
+            )
+            v.row("d_more", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, align: .Center, justify: .Center }) { mut v =>
+                draw_secondary_btn(mut v, "d_more_btn", more_lbl, false, false, .LoadMoreDuplicates)
+            }
+        }
     }
 }
 
 priv fn draw_age_tab(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let hdr_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(17.5) })
     v.text("age_hdr", s.i18n.t("analytics.ageTitle"), hdr_st)
 
+    let total_files: u64 = 0u64
     let max_sz: u64 = 1u64
     for b in s.analytics.age_buckets {
+        total_files += b.file_count
         if b.total_size > max_sz { max_sz = b.total_size }
     }
+    if total_files == 0u64 {
+        let mut_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_regular(13.5) })
+        v.col("age_emp_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+            v.text("age_emp", s.i18n.t("analytics.ageEmpty"), mut_st)
+            draw_primary_btn(mut v, "age_cta", s.i18n.t("nav.scan"), 48.0, false, false, false, .PickScanFolder)
+        }
+        return
+    }
+
+    // Dynamic responsive container bar width
+    let bar_full_raw = s.win_w - 310.0
+    let bar_full = if bar_full_raw < 240.0 { 240.0 } else { bar_full_raw }
     let card_st = v.style(ui.Style { bg: .Some(bg_panel()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, pad: ui.Insets.all(14.0) })
     let lbl_st = v.style(ui.Style { color: .Some(text_primary()), font: font_semibold(13.5) })
     let meta_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_mono(12.0) })
@@ -2128,14 +2769,13 @@ priv fn draw_age_tab(s: AppState, mut v: ui.View<Msg>) {
         for i in 0..s.analytics.age_buckets.len() {
             let b = s.analytics.age_buckets[i]
             let ratio = (b.total_size.to_f64() / max_sz.to_f64()).to_f32()
-            let bar_full: f32 = 1040.0
             let fw = if bar_full * ratio < 4.0 { 4.0 } else if bar_full * ratio > bar_full { bar_full } else { bar_full * ratio }
             v.col_at("ab", i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
                 v.row("ah", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                     v.text("al", s.i18n.t(age_bucket_i18n_key(b.kind)), lbl_st)
                     v.space()
-                    v.text("am", "${format_size(b.total_size, s.size_unit, s.decimals)}  ·  ${s.i18n.tf1("analytics.filesUnit", "count", format_count(b.file_count))}", meta_st)
-                    v.text("ap", format_percent(b.share_pct), pct_st)
+                    v.text("am", "${format_size_loc(b.total_size, s.size_unit, s.decimals, loc)}  ·  ${s.i18n.tf1("analytics.filesUnit", "count", format_count_loc(b.file_count, loc))}", meta_st)
+                    v.text("ap", format_percent_loc(b.share_pct, loc), pct_st)
                 }
                 v.row("abr", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: track_st }) { mut v =>
                     v.rect("abf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 7.0 }, style: fill_st })
@@ -2146,46 +2786,47 @@ priv fn draw_age_tab(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let st_bar = v.style(ui.Style { bg: .Some(bg_sidebar()), pad: ui.Insets.xy(16.0, 6.0) })
     let pri_st = v.style(ui.Style { color: .Some(text_primary()), font: font_mono(11.0) })
     let sec_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_mono(11.0) })
     let mut_st = v.style(ui.Style { color: .Some(text_muted()), font: font_mono(11.0) })
     let toast_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_semibold(11.5) })
 
-    v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 10.0, style: st_bar }) { mut v =>
+    v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, style: st_bar }) { mut v =>
         if s.tree.drive_total > 0u64 {
-            v.text("st_fr", s.i18n.tf2("status.freeSpace", "free", format_size(s.tree.drive_free, s.size_unit, s.decimals), "total", format_size(s.tree.drive_total, s.size_unit, s.decimals)), pri_st)
+            v.text("st_fr", s.i18n.tf2("status.freeSpace", "free", format_size_loc(s.tree.drive_free, s.size_unit, s.decimals, loc), "total", format_size_loc(s.tree.drive_total, s.size_unit, s.decimals, loc)), pri_st)
             v.text("d1", "·", mut_st)
         }
         if s.scanning {
             v.text("st_sc", s.i18n.tf1("status.scanning", "path", truncate_ellipsis(s.tree.root_path, 32u64)), toast_st)
             v.text("d0", "·", mut_st)
-            v.text("st_ff", s.i18n.tf2("status.filesFolders", "files", format_count(s.scan_prog_files), "folders", format_count(s.scan_prog_folders)), sec_st)
+            v.text("st_ff", s.i18n.tf2("status.filesFolders", "files", format_count_loc(s.scan_prog_files, loc), "folders", format_count_loc(s.scan_prog_folders, loc)), sec_st)
             v.text("d4", "·", mut_st)
-            v.text("st_ms", s.i18n.tf1("status.elapsed", "ms", format_count(s.scan_prog_elapsed_ms)), mut_st)
+            v.text("st_ms", s.i18n.tf1("status.elapsed", "ms", format_count_loc(s.scan_prog_elapsed_ms, loc)), mut_st)
         } else {
             let rm = if s.tree.root_id is .Some(r) && r < s.metrics.len() { s.metrics[r] } else { NodeMetrics {} }
-            v.text("st_ff", s.i18n.tf2("status.filesFolders", "files", format_count(rm.file_count), "folders", format_count(rm.folder_count)), sec_st)
+            v.text("st_ff", s.i18n.tf2("status.filesFolders", "files", format_count_loc(rm.file_count, loc), "folders", format_count_loc(rm.folder_count, loc)), sec_st)
             if s.tree.stopped {
                 v.text("ds", "·", mut_st)
                 v.text("st_st", s.i18n.t("status.stopped"), toast_st)
             }
             if s.advanced_mode {
                 v.text("d2", "·", mut_st)
-                v.text("st_ex", s.i18n.tf1("status.excluded", "count", format_count(s.excluded_count)), mut_st)
+                v.text("st_ex", s.i18n.tf1("status.excluded", "count", format_count_loc(s.excluded_count, loc)), mut_st)
                 v.text("d3", "·", mut_st)
-                v.text("st_cl", s.i18n.tf1("status.cluster", "bytes", format_count(s.tree.cluster_size)), mut_st)
+                v.text("st_cl", s.i18n.tf1("status.cluster", "bytes", format_count_loc(s.tree.cluster_size, loc)), mut_st)
             }
             v.text("d4", "·", mut_st)
-            v.text("st_ms", s.i18n.tf1("status.elapsed", "ms", format_count(s.tree.elapsed_ms)), mut_st)
+            v.text("st_ms", s.i18n.tf1("status.elapsed", "ms", format_count_loc(s.tree.elapsed_ms, loc)), mut_st)
         }
         v.space()
         if !s.toast_msg.is_empty() {
-            v.text("toast", s.toast_msg, toast_st)
+            v.text("toast", truncate_ellipsis(s.toast_msg, 64u64), toast_st)
         }
-        let errs = if s.scanning { s.scan_prog_errors } else { s.tree.errors.len() }
+        let errs = if s.scanning { s.scan_prog_errors } else { s.tree.total_errors() }
         if errs > 0u64 {
-            let err_btn = v.style(ui.Style { bg: .Some(blood_tint()), border_w: 1.0, border: .Some(amber_warn()), radius: 4.0, pad: ui.Insets.xy(8.0, 2.0) })
+            let err_btn = v.style(ui.Style { bg: .Some(blood_tint()), border_w: 1.0, border: .Some(amber_warn()), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0) })
             let err_txt = v.style(ui.Style { color: .Some(amber_warn()), font: font_mono(11.0) })
             v.row("err_pill", ui.Box { w: .Hug, h: .Hug, style: err_btn }) { mut v =>
                 v.on_click(.OpenErrors)
@@ -2205,15 +2846,14 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>) {
     let div_st = v.style(ui.Style { bg: .Some(border_subtle()) })
 
     v.col("set_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("set_card", ui.Box { w: .Fixed { pt: 540.0 }, h: .Hug, gap: 12.0, style: card }) { mut v =>
+        v.col("set_card", ui.Box { w: .Fixed { pt: 580.0 }, h: .Hug, gap: 12.0, style: card }) { mut v =>
             v.row("sh", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.text("st", s.i18n.t("settings.title"), title_st)
                 v.space()
-                draw_chip(mut v, "sc", s.i18n.t("dialogs.close"), false, .CloseSettings)
+                draw_secondary_btn(mut v, "sc", s.i18n.t("dialogs.close"), false, false, .CloseSettings)
             }
             v.rect("sd0", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
-            // Interface & Language
             v.text("s1", s.i18n.t("settings.interfaceSection"), sec_st)
             draw_switch_row(mut v, "s_adv", s.i18n.t("settings.advancedMode"), s.advanced_mode, .ToggleAdvanced)
             v.text("s_hint", s.i18n.t("settings.advancedHint"), hint_st)
@@ -2228,14 +2868,12 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>) {
             }
             v.rect("sd1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
-            // Display (clean single-line toggle rows — zero wrapping)
             v.text("s2", s.i18n.t("settings.displaySection"), sec_st)
             draw_switch_row(mut v, "o_sp", s.i18n.t("options.touchMode"), s.spacious, .ToggleSpacious)
             draw_switch_row(mut v, "o_bl", s.i18n.t("options.largeBold"), s.bold_large, .ToggleBoldLarge)
             draw_switch_row(mut v, "o_sf", s.i18n.t("options.showFiles"), s.show_files_in_tree, .ToggleShowFiles)
             v.rect("sd2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
-            // System & Export
             v.text("s3", s.i18n.t("settings.systemSection"), sec_st)
             draw_switch_row(mut v, "o_adm", s.i18n.t("admin.alwaysAdmin"), s.always_admin, .ToggleAlwaysAdmin)
             v.text("s_ahint", s.i18n.t("admin.alwaysAdminHint"), hint_st)
@@ -2247,7 +2885,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>) {
                 draw_chip(mut v, "se_m", "MD", false, .ExportReport { fmt: "md" })
                 v.space()
                 if !s.is_admin {
-                    draw_chip(mut v, "se_adm", s.i18n.t("nav.runAdmin"), true, .RestartAsAdmin)
+                    draw_primary_btn(mut v, "se_adm", s.i18n.t("nav.runAdmin"), 44.0, false, false, false, .RestartAsAdmin)
                 }
             }
             v.text("s_abt", "${s.i18n.t("app.name")} ${s.i18n.t("app.version")} · ${s.i18n.t("dialogs.aboutBody")}", hint_st)
@@ -2261,11 +2899,9 @@ priv fn draw_pre_scan_admin_modal(s: AppState, target_path: str, mut v: ui.View<
     let title_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(17.0) })
     let body_st = v.style(ui.Style { color: .Some(text_body()), font: font_regular(13.0) })
     let hint_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(11.5) })
-    let cta_st = v.style(ui.Style { bg: .Some(crimson_primary()), hover_bg: .Some(scarlet_bright()), radius: 4.0, pad: ui.Insets.xy(16.0, 7.0) })
-    let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
 
     v.col("psa_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("psa_card", ui.Box { w: .Fixed { pt: 600.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
+        v.col("psa_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
             v.row("psah", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.text("psat", s.i18n.t("admin.preScanTitle"), title_st)
                 v.space()
@@ -2275,13 +2911,10 @@ priv fn draw_pre_scan_admin_modal(s: AppState, target_path: str, mut v: ui.View<
             draw_switch_row(mut v, "psa_alw", s.i18n.t("admin.alwaysAdmin"), s.always_admin, .ToggleAlwaysAdmin)
             v.text("psahint", s.i18n.t("admin.alwaysAdminHint"), hint_st)
             v.row("psa_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.row("psa_go", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: cta_st }) { mut v =>
-                    v.on_click(.ConfirmPreScanAdmin)
-                    v.text("psagt", s.i18n.t("admin.restartNow"), cta_txt)
-                }
-                draw_chip(mut v, "psa_cont", s.i18n.t("admin.scanWithoutAdmin"), false, .ContinueScanWithoutAdmin)
+                draw_primary_btn(mut v, "psa_go", s.i18n.t("admin.restartNow"), 44.0, false, false, false, .ConfirmPreScanAdmin)
+                draw_secondary_btn(mut v, "psa_cont", s.i18n.t("admin.scanWithoutAdmin"), false, false, .ContinueScanWithoutAdmin)
                 v.space()
-                draw_chip(mut v, "psa_can", s.i18n.t("dialogs.cancel"), false, .CancelPreScanAdmin)
+                draw_secondary_btn(mut v, "psa_can", s.i18n.t("dialogs.cancel"), false, false, .CancelPreScanAdmin)
             }
         }
     }
@@ -2293,27 +2926,23 @@ priv fn draw_admin_prompt_modal(s: AppState, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { bg: .Some(bg_elevated()), border_w: 1.0, border: .Some(border_accent()), radius: 6.0, pad: ui.Insets.all(22.0) })
     let title_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(17.0) })
     let body_st = v.style(ui.Style { color: .Some(text_body()), font: font_regular(13.0) })
-    let cta_st = v.style(ui.Style { bg: .Some(crimson_primary()), hover_bg: .Some(scarlet_bright()), radius: 4.0, pad: ui.Insets.xy(16.0, 7.0) })
-    let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
 
     v.col("ap_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("ap_card", ui.Box { w: .Fixed { pt: 600.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
+        v.col("ap_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
             v.text("apt", s.i18n.t("admin.promptTitle"), title_st)
             v.text("apb", s.i18n.tp("admin.promptBody", denied), body_st)
             draw_switch_row(mut v, "ap_alw", s.i18n.t("admin.alwaysAdmin"), s.always_admin, .ToggleAlwaysAdmin)
             v.row("ap_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.row("ap_go", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: cta_st }) { mut v =>
-                    v.on_click(.RestartAsAdmin)
-                    v.text("apgt", s.i18n.t("admin.restartNow"), cta_txt)
-                }
-                draw_chip(mut v, "ap_er", s.i18n.t("admin.viewErrors"), false, .OpenErrors)
-                draw_chip(mut v, "ap_no", s.i18n.t("admin.continueLimited"), false, .DismissAdminPrompt { suppress: true })
+                draw_primary_btn(mut v, "ap_go", s.i18n.t("admin.restartNow"), 44.0, false, false, false, .RestartAsAdmin)
+                draw_secondary_btn(mut v, "ap_er", s.i18n.t("admin.viewErrors"), false, false, .OpenErrors)
+                draw_secondary_btn(mut v, "ap_no", s.i18n.t("admin.continueLimited"), false, false, .DismissAdminPrompt { suppress: true })
             }
         }
     }
 }
 
 priv fn draw_errors_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let backdrop = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)), overlay: true })
     let card = v.style(ui.Style { bg: .Some(bg_elevated()), border_w: 1.0, border: .Some(border_strong()), radius: 6.0, pad: ui.Insets.all(20.0) })
     let title_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(16.5) })
@@ -2321,14 +2950,17 @@ priv fn draw_errors_modal(s: AppState, mut v: ui.View<Msg>) {
     let msg_st = v.style(ui.Style { color: .Some(amber_warn()), font: font_regular(11.0) })
 
     v.col("er_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("er_card", ui.Box { w: .Fixed { pt: 580.0 }, h: .Fixed { pt: 380.0 }, gap: 10.0, style: card }) { mut v =>
+        v.col("er_card", ui.Box { w: .Fixed { pt: 640.0 }, h: .Fixed { pt: 400.0 }, gap: 10.0, style: card }) { mut v =>
             v.row("eh", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 v.text("et", s.i18n.t("dialogs.errorsTitle"), title_st)
                 v.space()
                 if s.tree.access_denied_count() > 0u64 && !s.is_admin {
-                    draw_chip(mut v, "er_adm", s.i18n.t("admin.restartNow"), true, .RestartAsAdmin)
+                    draw_primary_btn(mut v, "er_adm", s.i18n.t("admin.restartNow"), 44.0, false, false, false, .RestartAsAdmin)
                 }
-                draw_chip(mut v, "er_cls", s.i18n.t("dialogs.close"), false, .CloseErrors)
+                draw_secondary_btn(mut v, "er_cls", s.i18n.t("dialogs.close"), false, false, .CloseErrors)
+            }
+            if s.tree.dropped_errors > 0u64 {
+                v.text("edrop", s.i18n.tf1("dialogs.droppedErrorsNote", "count", format_count_loc(s.tree.dropped_errors, loc)), msg_st)
             }
             v.scroll("er_sc", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
                 if s.tree.errors.is_empty() {
@@ -2338,7 +2970,7 @@ priv fn draw_errors_modal(s: AppState, mut v: ui.View<Msg>) {
                     for i in 0..cap {
                         let e = s.tree.errors[i]
                         v.row_at("err", i, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                            v.text("ep", truncate_ellipsis(e.path, 52u64), path_st)
+                            v.text("ep", truncate_ellipsis(e.path, 48u64), path_st)
                             v.text("em", e.message, msg_st)
                         }
                     }
@@ -2348,26 +2980,23 @@ priv fn draw_errors_modal(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_recycle_modal(s: AppState, path: str, name: str, size: u64, mut v: ui.View<Msg>) {
+priv fn draw_recycle_modal(s: AppState, path: str, name: str, size: u64, is_dir: bool, mut v: ui.View<Msg>) {
+    let loc = s.i18n.locale
     let backdrop = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)), overlay: true })
-    let card = v.style(ui.Style { bg: .Some(bg_elevated()), border_w: 1.0, border: .Some(border_accent()), radius: 6.0, pad: ui.Insets.all(20.0) })
+    let card = v.style(ui.Style { bg: .Some(bg_elevated()), border_w: 1.0, border: .Some(border_accent()), radius: 6.0, pad: ui.Insets.all(22.0) })
     let title_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(16.0) })
     let body_st = v.style(ui.Style { color: .Some(text_body()), font: font_regular(13.0) })
     let mut_st = v.style(ui.Style { color: .Some(text_muted()), font: font_mono(11.0) })
-    let cta_st = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 4.0, pad: ui.Insets.xy(14.0, 7.0) })
-    let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
+    let body_key = if is_dir { "dialogs.confirmRecycleFolder" } else { "dialogs.confirmRecycleFile" }
 
     v.col("rc_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("rc_card", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 12.0, style: card }) { mut v =>
+        v.col("rc_card", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: card }) { mut v =>
             v.text("rct", s.i18n.t("dialogs.confirmRecycleTitle"), title_st)
-            v.text("rcb", s.i18n.tf2("dialogs.confirmRecycleBody", "name", name, "size", format_size(size, s.size_unit, s.decimals)), body_st)
+            v.text("rcb", s.i18n.tf2(body_key, "name", name, "size", format_size_loc(size, s.size_unit, s.decimals, loc)), body_st)
             v.text("rcp", truncate_ellipsis(path, 58u64), mut_st)
-            v.row("rc_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.row("rc_ok", ui.Box { w: .Hug, h: .Hug, style: cta_st }) { mut v =>
-                    v.on_click(.ConfirmRecycle)
-                    v.text("rckt", s.i18n.t("dialogs.confirm"), cta_txt)
-                }
-                draw_chip(mut v, "rc_no", s.i18n.t("dialogs.cancel"), false, .CancelRecycle)
+            v.row("rc_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                draw_primary_btn(mut v, "rc_ok", s.i18n.t("dialogs.confirm"), 44.0, false, false, false, .ConfirmRecycle)
+                draw_secondary_btn(mut v, "rc_no", s.i18n.t("dialogs.cancel"), false, false, .CancelRecycle)
             }
         }
     }
@@ -2375,31 +3004,34 @@ priv fn draw_recycle_modal(s: AppState, path: str, name: str, size: u64, mut v: 
 
 priv fn draw_new_folder_modal(s: AppState, parent: str, mut v: ui.View<Msg>) {
     let backdrop = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)), overlay: true })
-    let card = v.style(ui.Style { bg: .Some(bg_elevated()), border_w: 1.0, border: .Some(border_strong()), radius: 6.0, pad: ui.Insets.all(20.0) })
+    let card = v.style(ui.Style { bg: .Some(bg_elevated()), border_w: 1.0, border: .Some(border_strong()), radius: 6.0, pad: ui.Insets.all(22.0) })
     let title_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(16.0) })
     let body_st = v.style(ui.Style { color: .Some(text_body()), font: font_regular(12.5) })
-    let err_st = v.style(ui.Style { color: .Some(amber_warn()), font: font_regular(11.5) })
-    let in_box = v.style(ui.Style { bg: .Some(bg_input()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, pad: ui.Insets.xy(8.0, 2.0) })
+    let err_st = v.style(ui.Style { color: .Some(amber_warn()), font: font_regular(12.0) })
+    let has_err = !s.new_folder_error.is_empty()
+    let in_box = v.style(ui.Style {
+        bg: .Some(bg_input()),
+        border_w: if has_err { 1.5 } else { 1.0 },
+        border: .Some(if has_err { amber_warn() } else { border_subtle() }),
+        radius: 4.0,
+        pad: ui.Insets.xy(10.0, 2.0),
+    })
     let field_st = v.style(ui.Style { color: .Some(text_primary()), font: font_regular(13.0) })
-    let cta_st = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 4.0, pad: ui.Insets.xy(14.0, 7.0) })
-    let cta_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.5) })
 
     v.col("nf_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("nf_card", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 10.0, style: card }) { mut v =>
+        v.col("nf_card", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: card }) { mut v =>
             v.text("nft", s.i18n.t("dialogs.newFolderTitle"), title_st)
             v.text("nfp", s.i18n.tf1("dialogs.newFolderPrompt", "parent", truncate_ellipsis(parent, 44u64)), body_st)
-            v.row("nf_box", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: in_box }) { mut v =>
-                v.field("nf_in", "NewFolder", s.new_folder_input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: field_st }, |move t| Msg.SetNewFolderInput { text: move t })
+            v.row("nf_box", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, style: in_box }) { mut v =>
+                v.field("nf_in", "NewFolder", s.new_folder_input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }, |move t| Msg.SetNewFolderInput { text: move t })
             }
-            if !s.new_folder_error.is_empty() {
+            if has_err {
                 v.text("nfe", s.new_folder_error, err_st)
             }
-            v.row("nf_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.row("nf_ok", ui.Box { w: .Hug, h: .Hug, style: cta_st }) { mut v =>
-                    v.on_click(.ConfirmNewFolder)
-                    v.text("nfkt", s.i18n.t("dialogs.create"), cta_txt)
-                }
-                draw_chip(mut v, "nf_no", s.i18n.t("dialogs.cancel"), false, .CancelNewFolder)
+            // Submit stays enabled so users get direct inline feedback + field focus instead of silent disablement
+            v.row("nf_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                draw_primary_btn(mut v, "nf_ok", s.i18n.t("dialogs.create"), 44.0, false, false, false, .ConfirmNewFolder)
+                draw_secondary_btn(mut v, "nf_no", s.i18n.t("dialogs.cancel"), false, false, .CancelNewFolder)
             }
         }
     }

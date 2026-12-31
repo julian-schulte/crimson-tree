@@ -1,8 +1,8 @@
 [package]
 name = "crimsontree-setup"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Self-contained Windows GUI installer for CrimsonTree v0.1.0"
+description = "Self-contained Windows GUI installer for CrimsonTree v0.2.0"
 publish = false
 
 [profile.release]

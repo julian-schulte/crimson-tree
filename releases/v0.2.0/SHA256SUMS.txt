@@ -1,0 +1,2 @@
+3de142be9cd9b890e5033bfce04a883b8b585e083988922f8db71094d48552f0  CrimsonTree-0.2.0-Setup.exe
+4fda46c6830fa918332bcb8e296cc4abd319760a0ad3dd490cbfa84de852d83b  CrimsonTree-0.2.0-Portable-win64.zip
