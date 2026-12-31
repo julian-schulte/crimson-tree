@@ -3,13 +3,10 @@ namespace crimson_tree
 pub const WIN_W: f32 = 1360.0
 pub const WIN_H: f32 = 840.0
 
-extern service WinIcon {
-    fn set_window_icon(path: [u8]) -> i32 = "ct_set_window_icon"
-}
-
 struct CliArgs {
     screenshot: Option<str>
     screenshot_roots: Option<str>
+    no_auto_elevate: bool
     initial_path: str
 }
 
@@ -17,6 +14,7 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     let args = std.os.args()
     let screenshot: Option<str> = .None
     let screenshot_roots: Option<str> = .None
+    let no_auto_elevate = false
     let initial: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
@@ -31,6 +29,8 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
             screenshot_roots = .Some(args[i + 1u64].clone())
             i += 2u64
             continue
+        } else if a == "--no-auto-elevate" {
+            no_auto_elevate = true
         } else if !a.starts_with("-") && initial is .None {
             let exists = try { std.sys.Fs.exists(a)? } catch { std.sys.IoError { .. } => false }
             if exists {
@@ -43,6 +43,7 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     CliArgs {
         screenshot: move screenshot,
         screenshot_roots: move screenshot_roots,
+        no_auto_elevate: no_auto_elevate,
         initial_path: move init_path,
     }
 }
@@ -55,19 +56,19 @@ priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
     if !ok_mono { let _ = sh.font(FACE_UI_MONO, "Consolas", 0u8) }
 }
 
-priv fn apply_window_icon(base_dir: str) needs { std.sys.Fs, WinIcon } {
+priv fn apply_window_icon(base_dir: str) needs { std.sys.Fs, WinNative } {
     let cand1 = normalize_windows_path("${base_dir}\\assets\\icon.ico")
     let ok1 = try { std.sys.Fs.exists(cand1)? } catch { std.sys.IoError { .. } => false }
     if ok1 {
         let b = std.bytes.of_str(cand1)
-        let _ = WinIcon.set_window_icon(b.view_of())
+        let _ = WinNative.set_window_icon(b.view_of())
         return
     }
     let cand2 = normalize_windows_path("assets\\icon.ico")
     let ok2 = try { std.sys.Fs.exists(cand2)? } catch { std.sys.IoError { .. } => false }
     if ok2 {
         let b = std.bytes.of_str(cand2)
-        let _ = WinIcon.set_window_icon(b.view_of())
+        let _ = WinNative.set_window_icon(b.view_of())
     }
 }
 
@@ -90,15 +91,17 @@ priv fn load_logo_image(mut sh: ui.Window, base_dir: str) -> ui.ImageId needs { 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, WinIcon } {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, WinNative } {
         let cli = parse_cli()
         let exe_path = self_exe_path()
         let base_dir = parent_dir_path(exe_path) ?? current_dir_str()
         let is_shot = (cli.screenshot is .Some(_)) || (cli.screenshot_roots is .Some(_))
 
-        // If user enabled "Always run as Administrator", elevate automatically on interactive launch
-        if !is_shot && load_always_admin() && !is_running_as_admin() {
-            if relaunch_as_admin(exe_path, cli.initial_path) {
+        // If user enabled "Always run as Administrator", elevate cleanly via Win32 ShellExecuteExW
+        // and WAIT for the elevated window to close so parent launchers never see an immediate exit.
+        // If user cancels UAC, fall through and open the non-elevated window normally.
+        if !is_shot && !cli.no_auto_elevate && load_always_admin() && !is_running_as_admin() {
+            if relaunch_as_admin(exe_path, cli.initial_path, true) {
                 return 0u8
             }
         }

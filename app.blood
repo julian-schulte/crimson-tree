@@ -166,7 +166,7 @@ pub fn AppState.init(
     exe_path: str,
     logo_img: ui.ImageId,
     screenshot_mode: bool,
-) -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, WinNative } {
     let detected = detect_system_locale()
     let base_dir = parent_dir_path(exe_path) ?? current_dir_str()
     let i18n = load_i18n(detected, base_dir)
@@ -392,7 +392,7 @@ pub fn handle_msg(
     mut s: AppState,
     move msg: Msg,
     move cmds: ui.Cmds<Msg>,
-) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, WinNative } {
     match move msg {
         .SelectTab { tab } => { s.active_tab = tab; s.context_node = .None }
         .PickScanFolder => {
@@ -618,7 +618,7 @@ pub fn handle_msg(
         .ConfirmPreScanAdmin => {
             let target = s.pre_scan_admin_path.clone() ?? s.tree.root_path.clone()
             s.pre_scan_admin_path = .None
-            if relaunch_as_admin(s.exe_path, target) {
+            if relaunch_as_admin(s.exe_path, target, false) {
                 cmds.quit()
             } else {
                 s.toast_msg = s.i18n.t("dialogs.adminNote")
@@ -635,7 +635,7 @@ pub fn handle_msg(
         }
         .CancelPreScanAdmin => s.pre_scan_admin_path = .None
         .RestartAsAdmin => {
-            if relaunch_as_admin(s.exe_path, s.tree.root_path) {
+            if relaunch_as_admin(s.exe_path, s.tree.root_path, false) {
                 cmds.quit()
             } else {
                 s.toast_msg = s.i18n.t("dialogs.adminNote")

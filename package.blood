@@ -4,10 +4,10 @@
     entry: "crimson_tree.main"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "image", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "csv", source: .Blood }]
     ffi: Ffi {
-        symbols: ["ct_set_window_icon"]
+        symbols: ["ct_set_window_icon", "ct_is_admin", "ct_relaunch_admin"]
         windows: Link {
             c_sources: ["native/win_icon.c"]
-            libs: ["user32"]
+            libs: ["user32", "shell32", "advapi32"]
         }
     }
 }

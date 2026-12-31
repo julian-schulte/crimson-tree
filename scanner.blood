@@ -84,11 +84,16 @@ pub fn detect_system_locale() -> Locale needs { std.sys.Env, std.sys.Process } {
     .En
 }
 
-/// Returns true if the current process runs with Administrator privileges on Windows.
-pub fn is_running_as_admin() -> bool needs { std.sys.Process } {
+extern service WinNative {
+    fn set_window_icon(path: [u8]) -> i32 = "ct_set_window_icon"
+    fn is_admin() -> i32 = "ct_is_admin"
+    fn relaunch_admin(exe: [u8], args: [u8], wait_for_exit: i32) -> i32 = "ct_relaunch_admin"
+}
+
+/// Returns true if the current process runs with Administrator privileges on Windows (native Win32 token check).
+pub fn is_running_as_admin() -> bool needs { WinNative } {
     if std.os.target_os() != 2u8 { return false }
-    let res = run_ps("([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")
-    std.text.ascii_lower_str(res) == "true"
+    WinNative.is_admin() != 0
 }
 
 /// Lists mounted drives with live total/free space and filesystem type.
@@ -238,14 +243,16 @@ pub fn quote_win_arg(raw: str) -> str {
     out
 }
 
-/// Relaunches CrimsonTree with UAC Administrator privileges targeting `target_path`.
-pub fn relaunch_as_admin(exe_path: str, target_path: str) -> bool needs { std.sys.Process } {
+/// Relaunches CrimsonTree with native Win32 UAC (`ShellExecuteExW` `"runas"`) targeting `target_path`.
+/// When `wait_for_exit` is true, stays alive until the elevated window closes so parent launchers don't see an early exit.
+pub fn relaunch_as_admin(exe_path: str, target_path: str, wait_for_exit: bool) -> bool needs { WinNative } {
     if std.os.target_os() != 2u8 || exe_path.is_empty() { return false }
-    let exe_b64 = std.enc.base64_str(std.bytes.of_str(normalize_windows_path(exe_path)).view_of(), .Standard)
-    let quoted_arg = quote_win_arg(normalize_windows_path(target_path))
-    let arg_b64 = std.enc.base64_str(std.bytes.of_str(quoted_arg).view_of(), .Standard)
-    let script = "$$e = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$a = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${arg_b64}')); Start-Process -FilePath $$e -ArgumentList $$a -Verb RunAs; 'OK'"
-    run_ps(script) == "OK"
+    let exe_norm = normalize_windows_path(exe_path)
+    let arg_str = "--no-auto-elevate ${quote_win_arg(normalize_windows_path(target_path))}"
+    let eb = std.bytes.of_str(exe_norm)
+    let ab = std.bytes.of_str(arg_str)
+    let wait_flag: i32 = if wait_for_exit { 1 } else { 0 }
+    WinNative.relaunch_admin(eb.view_of(), ab.view_of(), wait_flag) != 0
 }
 
 /// Queries current working directory cleanly via `std.sys.Fs` / OS fallback.
