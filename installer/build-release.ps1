@@ -35,8 +35,11 @@ try {
     Copy-Item (Join-Path $AppDir 'locales\en\translation.json') (Join-Path $StageDir 'locales\en\translation.json') -Force
     Copy-Item (Join-Path $AppDir 'locales\de\translation.json') (Join-Path $StageDir 'locales\de\translation.json') -Force
     Copy-Item (Join-Path $AppDir 'README.md') (Join-Path $StageDir 'README.md') -Force
+    if (Test-Path (Join-Path $AppDir 'SECURITY.md')) {
+        Copy-Item (Join-Path $AppDir 'SECURITY.md') (Join-Path $StageDir 'SECURITY.md') -Force
+    }
 
-    # Write clean self-contained Uninstaller script
+    # Write clean self-contained Uninstaller script (zero cmd.exe / zero shell string interpolation)
     $UninstallPs = @'
 $ErrorActionPreference = 'SilentlyContinue'
 $installDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -45,12 +48,15 @@ Start-Sleep -Milliseconds 300
 
 $smLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrimsonTree.lnk'
 $dkLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'CrimsonTree.lnk'
-Remove-Item -Force $smLink, $dkLink -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $smLink -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $dkLink -Force -ErrorAction SilentlyContinue
 Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CrimsonTree' -Recurse -Force -ErrorAction SilentlyContinue
 
-# Remove install folder asynchronously after script exits
-$cmd = "ping 127.0.0.1 -n 2 >nul & rmdir /s /q `"$installDir`""
-Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cmd -WindowStyle Hidden
+# Remove install folder asynchronously via Base64-encoded PowerShell (injection-safe, no cmd.exe)
+$dirB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($installDir))
+$cleanupScript = "Start-Sleep -Seconds 2; `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$dirB64')); if (Test-Path -LiteralPath `$p) { Remove-Item -LiteralPath `$p -Recurse -Force -ErrorAction SilentlyContinue }"
+$enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cleanupScript))
+Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', $enc -WindowStyle Hidden
 '@
     Set-Content -Path (Join-Path $StageDir 'Uninstall.ps1') -Value $UninstallPs -Encoding UTF8
 

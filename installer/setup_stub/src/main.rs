@@ -124,14 +124,79 @@ fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\Program Files").join(APP_NAME)
 }
 
+fn validate_install_dir(dir: &Path) -> Result<PathBuf, String> {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Install directory must not be empty.".to_string());
+    }
+    if trimmed.len() > 200 {
+        return Err("Install directory path exceeds 200 characters.".to_string());
+    }
+    for ch in trimmed.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '*' | '?'
+            )
+        {
+            return Err(format!(
+                "Install directory contains disallowed character: {:?}",
+                ch
+            ));
+        }
+    }
+    for comp in dir.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("Install directory must not contain '..' path traversal.".to_string());
+        }
+    }
+    if !dir.is_absolute() {
+        return Err("Install directory must be an absolute path.".to_string());
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+#[cfg(test)]
+fn is_safe_zip_target(root: &str, candidate: &str) -> bool {
+    let mut prefix = root.to_ascii_lowercase();
+    if !prefix.ends_with('\\') {
+        prefix.push('\\');
+    }
+    candidate.to_ascii_lowercase().starts_with(&prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_slip_requires_trailing_backslash_boundary() {
+        assert!(is_safe_zip_target(r"C:\Apps\CrimsonTree", r"C:\Apps\CrimsonTree\crimson-tree.exe"));
+        assert!(!is_safe_zip_target(r"C:\Apps\CrimsonTree", r"C:\Apps\CrimsonTreeEvil\evil.exe"));
+        assert!(!is_safe_zip_target(r"C:\Apps\CrimsonTree", r"C:\Windows\System32\evil.dll"));
+    }
+
+    #[test]
+    fn validate_install_dir_blocks_traversal_and_shell_chars() {
+        assert!(validate_install_dir(Path::new(r"C:\Users\Test\Programs\CrimsonTree")).is_ok());
+        assert!(validate_install_dir(Path::new(r"relative\path")).is_err());
+        assert!(validate_install_dir(Path::new(r"C:\Apps\..\Windows")).is_err());
+        assert!(validate_install_dir(Path::new("C:\\Apps\\bad\"quote")).is_err());
+        assert!(validate_install_dir(Path::new("C:\\Apps\\bad&cmd")).is_err());
+        assert!(validate_install_dir(Path::new("C:\\Apps\\bad\nline")).is_err());
+    }
+}
+
 fn install_to(install_dir: &Path, create_shortcuts: bool, register_uninstall: bool) -> Result<PathBuf, String> {
-    fs::create_dir_all(install_dir).map_err(|e| format!("Failed to create install folder: {e}"))?;
+    let clean_dir = validate_install_dir(install_dir)?;
+    fs::create_dir_all(&clean_dir).map_err(|e| format!("Failed to create install folder: {e}"))?;
 
     let tmp_zip = env::temp_dir().join(format!("crimsontree-setup-{}.zip", std::process::id()));
     fs::write(&tmp_zip, PAYLOAD_ZIP).map_err(|e| format!("Failed to stage payload: {e}"))?;
 
     let zip_b64 = b64_encode(tmp_zip.to_string_lossy().as_bytes());
-    let dst_b64 = b64_encode(install_dir.to_string_lossy().as_bytes());
+    let dst_b64 = b64_encode(clean_dir.to_string_lossy().as_bytes());
     let shortcuts_flag = if create_shortcuts { "$true" } else { "$false" };
     let reg_flag = if register_uninstall { "$true" } else { "$false" };
 
@@ -141,23 +206,36 @@ $ErrorActionPreference = 'Stop'
 $zip = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{zip_b64}'))
 $dst = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{dst_b64}'))
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-if (!(Test-Path $dst)) {{ New-Item -ItemType Directory -Path $dst -Force | Out-Null }}
+if (!(Test-Path -LiteralPath $dst)) {{ New-Item -ItemType Directory -Path $dst -Force | Out-Null }}
+$fullRoot = [System.IO.Path]::GetFullPath($dst)
+if (!$fullRoot.EndsWith('\')) {{ $fullRoot = $fullRoot + '\' }}
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
 try {{
     foreach ($entry in $archive.Entries) {{
-        $rel = $entry.FullName -replace '/', '\'
-        if ([string]::IsNullOrWhiteSpace($rel)) {{ continue }}
+        $rawName = $entry.FullName
+        if ([string]::IsNullOrWhiteSpace($rawName)) {{ continue }}
+        if ($rawName -match '[\x00-\x1F]') {{
+            throw "Blocked zip entry with control characters."
+        }}
+        $rel = $rawName -replace '/', '\'
+        if ($rel.StartsWith('\') -or $rel.Contains(':')) {{
+            throw "Blocked rooted or drive-qualified zip entry: $rel"
+        }}
+        foreach ($seg in ($rel -split '\\')) {{
+            if ($seg -eq '..') {{
+                throw "Blocked zip traversal segment: $rel"
+            }}
+        }}
         $target = Join-Path $dst $rel
         $fullTarget = [System.IO.Path]::GetFullPath($target)
-        $fullRoot = [System.IO.Path]::GetFullPath($dst)
         if (!$fullTarget.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)) {{
             throw "Blocked zip traversal entry: $rel"
         }}
         if ($rel.EndsWith('\')) {{
-            if (!(Test-Path $fullTarget)) {{ New-Item -ItemType Directory -Path $fullTarget -Force | Out-Null }}
+            if (!(Test-Path -LiteralPath $fullTarget)) {{ New-Item -ItemType Directory -Path $fullTarget -Force | Out-Null }}
         }} else {{
             $parent = Split-Path -Parent $fullTarget
-            if (!(Test-Path $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
+            if (!(Test-Path -LiteralPath $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $fullTarget, $true)
         }}
     }}
@@ -174,7 +252,7 @@ if ({shortcuts_flag}) {{
     $smLink = $wsh.CreateShortcut((Join-Path $startMenu '{APP_NAME}.lnk'))
     $smLink.TargetPath = $exe
     $smLink.WorkingDirectory = $dst
-    if (Test-Path $ico) {{ $smLink.IconLocation = "$ico,0" }}
+    if (Test-Path -LiteralPath $ico) {{ $smLink.IconLocation = "$ico,0" }}
     $smLink.Description = '{APP_NAME} v{APP_VERSION} Disk Space Analyzer'
     $smLink.Save()
 
@@ -182,7 +260,7 @@ if ({shortcuts_flag}) {{
     $dkLink = $wsh.CreateShortcut((Join-Path $desktop '{APP_NAME}.lnk'))
     $dkLink.TargetPath = $exe
     $dkLink.WorkingDirectory = $dst
-    if (Test-Path $ico) {{ $dkLink.IconLocation = "$ico,0" }}
+    if (Test-Path -LiteralPath $ico) {{ $dkLink.IconLocation = "$ico,0" }}
     $dkLink.Description = '{APP_NAME} v{APP_VERSION} Disk Space Analyzer'
     $dkLink.Save()
 }}
@@ -191,16 +269,18 @@ if ({reg_flag}) {{
     $uninstPs = Join-Path $dst 'Uninstall.ps1'
     $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}'
     if (!(Test-Path $uninstKey)) {{ New-Item -Path $uninstKey -Force | Out-Null }}
-    $sizeKb = [int]((Get-ChildItem -Path $dst -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1024)
+    $sizeKb = [int]((Get-ChildItem -LiteralPath $dst -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1024)
     Set-ItemProperty -Path $uninstKey -Name 'DisplayName' -Value '{APP_NAME}'
     Set-ItemProperty -Path $uninstKey -Name 'DisplayVersion' -Value '{APP_VERSION}'
     Set-ItemProperty -Path $uninstKey -Name 'Publisher' -Value '{PUBLISHER}'
     Set-ItemProperty -Path $uninstKey -Name 'InstallLocation' -Value $dst
-    if (Test-Path $ico) {{ Set-ItemProperty -Path $uninstKey -Name 'DisplayIcon' -Value $ico }}
+    if (Test-Path -LiteralPath $ico) {{ Set-ItemProperty -Path $uninstKey -Name 'DisplayIcon' -Value $ico }}
     Set-ItemProperty -Path $uninstKey -Name 'EstimatedSize' -Value $sizeKb -Type DWord
     Set-ItemProperty -Path $uninstKey -Name 'NoModify' -Value 1 -Type DWord
     Set-ItemProperty -Path $uninstKey -Name 'NoRepair' -Value 1 -Type DWord
-    Set-ItemProperty -Path $uninstKey -Name 'UninstallString' -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uninstPs`""
+    $escapedUninst = $uninstPs.Replace('"', '\"')
+    $uninstCmd = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $escapedUninst + '"'
+    Set-ItemProperty -Path $uninstKey -Name 'UninstallString' -Value $uninstCmd
 }}
 'OK'
 "#
@@ -209,7 +289,7 @@ if ({reg_flag}) {{
     let res = run_ps(&script);
     let _ = fs::remove_file(&tmp_zip);
     res?;
-    Ok(install_dir.join("crimson-tree.exe"))
+    Ok(clean_dir.join("crimson-tree.exe"))
 }
 
 fn main() -> ExitCode {

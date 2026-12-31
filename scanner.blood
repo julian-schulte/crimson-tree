@@ -65,14 +65,32 @@ priv fn run_ps(script: str) -> str needs { std.sys.Process } {
     out.stdout.trim().clone()
 }
 
-/// Detects OS language automatically (CRIMSON_LANG override -> Windows UI culture -> POSIX env).
-pub fn detect_system_locale() -> Locale needs { std.sys.Env, std.sys.Process } {
+shareable extern service WinNative {
+    fn set_window_icon(path: [u8]) -> i32 = "ct_set_window_icon"
+    fn is_admin() -> i32 = "ct_is_admin"
+    fn relaunch_admin(exe: [u8], args: [u8], wait_for_exit: i32) -> i32 = "ct_relaunch_admin"
+    fn allocated_size(path: [u8], logical_size: u64, cluster_size: u64) -> u64 = "ct_allocated_size"
+    fn get_volume_cluster_size(path: [u8]) -> u64 = "ct_get_volume_cluster_size"
+    fn get_user_locale(mut out: [u8]) -> i32 = "ct_get_user_locale"
+    fn get_cwd(mut out: [u8]) -> i32 = "ct_get_cwd"
+    fn list_drives_native(mut out: [u8]) -> i32 = "ct_list_drives"
+    fn enable_file_drop() -> i32 = "ct_enable_file_drop"
+    fn poll_dropped_path(mut out: [u8]) -> i32 = "ct_poll_dropped_path"
+}
+
+/// Detects OS language natively via Win32 `GetUserDefaultLocaleName` (zero startup PowerShell).
+pub fn detect_system_locale() -> Locale needs { std.sys.Env, WinNative } {
     if std.sys.Env.var("CRIMSON_LANG") is .Some(v) {
         if !v.trim().is_empty() { return parse_locale_tag(v) }
     }
     if std.os.target_os() == 2u8 {
-        let tag = run_ps("[System.Globalization.CultureInfo]::CurrentUICulture.Name")
-        if !tag.is_empty() { return parse_locale_tag(tag) }
+        let buf = std.bytes.Bytes.zeroed(128u64)
+        let sl = buf.slice_mut(0u64, 128u64)
+        let n = WinNative.get_user_locale(mut sl)
+        if n > 0 {
+            let tag = buf.to_str_range(0u64, n.to_u64()) ?? ""
+            if !tag.is_empty() { return parse_locale_tag(tag) }
+        }
     }
     if std.sys.Env.var("LC_ALL") is .Some(v) {
         if !v.trim().is_empty() { return parse_locale_tag(v) }
@@ -86,14 +104,15 @@ pub fn detect_system_locale() -> Locale needs { std.sys.Env, std.sys.Process } {
     .En
 }
 
-shareable extern service WinNative {
-    fn set_window_icon(path: [u8]) -> i32 = "ct_set_window_icon"
-    fn is_admin() -> i32 = "ct_is_admin"
-    fn relaunch_admin(exe: [u8], args: [u8], wait_for_exit: i32) -> i32 = "ct_relaunch_admin"
-    fn allocated_size(path: [u8], logical_size: u64, cluster_size: u64) -> u64 = "ct_allocated_size"
+/// Queries the real NTFS/FAT/ReFS volume cluster size via Win32 `GetDiskFreeSpaceW`.
+pub fn query_volume_cluster_size(path: str) -> u64 needs { WinNative } {
+    if std.os.target_os() != 2u8 || path.is_empty() { return 4096u64 }
+    let b = std.bytes.of_str(path)
+    let c = WinNative.get_volume_cluster_size(b.view_of())
+    if c >= 512u64 { c } else { 4096u64 }
 }
 
-/// Returns true physical on-disk allocated bytes on Windows (exact for NTFS sparse, compressed & cloud files).
+/// Returns true physical on-disk allocated bytes on Windows (supports >260 char paths, NTFS sparse, compressed & cloud files).
 pub fn file_allocated_bytes(path: str, logical_size: u64, cluster_size: u64) -> u64 needs { WinNative } {
     if logical_size == 0u64 { return 0u64 }
     if std.os.target_os() == 2u8 {
@@ -109,8 +128,25 @@ pub fn is_running_as_admin() -> bool needs { WinNative } {
     WinNative.is_admin() != 0
 }
 
-/// Lists mounted drives with live total/free space and filesystem type.
-pub fn list_drives() -> Vec<DriveInfo> needs { std.sys.Process } {
+/// Enables OS file/folder drag-and-drop onto the CrimsonTree window (`WM_DROPFILES`).
+pub fn enable_window_file_drop() -> bool needs { WinNative } {
+    if std.os.target_os() != 2u8 { return false }
+    WinNative.enable_file_drop() != 0
+}
+
+/// Polls any folder path recently dropped onto the window.
+pub fn poll_window_dropped_path() -> Option<str> needs { WinNative } {
+    if std.os.target_os() != 2u8 { return .None }
+    let buf = std.bytes.Bytes.zeroed(4096u64)
+    let sl = buf.slice_mut(0u64, 4096u64)
+    let n = WinNative.poll_dropped_path(mut sl)
+    if n <= 0 { return .None }
+    let p = buf.to_str_range(0u64, n.to_u64()) ?? ""
+    if p.is_empty() || !validate_cli_path(p) { .None } else { .Some(move p) }
+}
+
+/// Lists mounted drives natively via Win32 APIs (zero startup PowerShell) including real per-volume cluster sizes.
+pub fn list_drives() -> Vec<DriveInfo> needs { WinNative } {
     let drives: Vec<DriveInfo> = []
     if std.os.target_os() != 2u8 {
         drives.push(DriveInfo {
@@ -124,18 +160,22 @@ pub fn list_drives() -> Vec<DriveInfo> needs { std.sys.Process } {
         })
         return drives
     }
-    let script = "[System.IO.DriveInfo]::GetDrives() | Where-Object { $$_.IsReady -and ($$_.DriveType -in 'Fixed','Removable','Network','Ram') } | ForEach-Object { \"$$($$_.Name)|$$($$_.VolumeLabel)|$$($$_.DriveFormat)|$$($$_.TotalSize)|$$($$_.AvailableFreeSpace)\" }"
-    let raw = run_ps(script)
+    let buf = std.bytes.Bytes.zeroed(8192u64)
+    let sl = buf.slice_mut(0u64, 8192u64)
+    let n = WinNative.list_drives_native(mut sl)
+    if n <= 0 { return drives }
+    let raw = buf.to_str_range(0u64, n.to_u64()) ?? ""
     for line in raw.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
-        let parts = trimmed.split("|")
-        if parts.len() < 5u64 { continue }
+        let parts = trimmed.split("\t")
+        if parts.len() < 6u64 { continue }
         let path = parts[0u64].clone()
         let label_raw = parts[1u64].clone()
         let fs_name = parts[2u64].clone()
         let total = std.num.parse_u64(parts[3u64]) ?? 0u64
         let free = std.num.parse_u64(parts[4u64]) ?? 0u64
+        let cluster = std.num.parse_u64(parts[5u64]) ?? 4096u64
         if total == 0u64 { continue }
         let letter = if path.ends_with("\\") && path.len() >= 2u64 {
             path[0u64..(path.len() - 1u64)].clone()
@@ -150,7 +190,7 @@ pub fn list_drives() -> Vec<DriveInfo> needs { std.sys.Process } {
             fs_name: move fs_name,
             total_bytes: total,
             free_bytes: free,
-            cluster_size: 4096u64,
+            cluster_size: if cluster >= 512u64 { cluster } else { 4096u64 },
         })
     }
     drives
@@ -211,32 +251,74 @@ pub fn move_to_recycle_bin(path: str, is_dir: bool) -> bool needs { std.sys.Proc
     run_ps(script) == "OK"
 }
 
-/// Loads persisted "Always run as Administrator" setting from `%APPDATA%\CrimsonTree\settings.json`.
-pub fn load_always_admin() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let dir = std.sys.Env.var("APPDATA") ?? ""
-    if dir.is_empty() { return false }
-    let cfg_path = "${dir}\\CrimsonTree\\settings.json"
-    let raw = std.sys.Fs.read_text(cfg_path) ?? ""
-    raw.contains("\"always_admin\":true") || raw.contains("\"always_admin\": true")
+@derive(Copy, Eq, Show)
+pub enum FolderCreateError {
+    InvalidName,
+    AlreadyExists,
+    AccessDenied,
+    Other,
 }
 
-/// Persists "Always run as Administrator" cleanly in `%APPDATA%\CrimsonTree\settings.json`.
-/// Avoids setting AppCompatFlags `RUNASADMIN` on the binary so non-interactive launchers never fail with Win32 error 740.
-pub fn save_always_admin(exe_path: str, enabled: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Creates a child folder safely with detailed error classification (no raw OS codes).
+pub fn create_folder_detailed(parent: str, raw_name: str) -> Result<str, FolderCreateError> needs { std.sys.Fs } {
+    let trimmed = raw_name.trim()
+    if !validate_folder_name(trimmed) {
+        return .Err(.InvalidName)
+    }
+    let full = join_child_path(parent, trimmed)
+    let already = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+    if already {
+        return .Err(.AlreadyExists)
+    }
+    let res = try { std.sys.Fs.create_dir(full)?; .Ok(full.clone()) } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Exists => .Err(.AlreadyExists)
+                .Denied | .NotPermitted => .Err(.AccessDenied)
+                .Other { code } => {
+                    if code == 5 || code == 13 { .Err(.AccessDenied) }
+                    else if code == 183 || code == 17 { .Err(.AlreadyExists) }
+                    else { .Err(.Other) }
+                }
+                _ => .Err(.Other)
+            }
+        }
+    }
+    res
+}
+
+/// Loads full persisted settings from `%APPDATA%\CrimsonTree\settings.json`.
+pub fn load_app_settings() -> AppSettings needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var("APPDATA") ?? ""
+    if dir.is_empty() { return AppSettings.defaults() }
+    let cfg_path = "${dir}\\CrimsonTree\\settings.json"
+    let raw = std.sys.Fs.read_text(cfg_path) ?? ""
+    parse_settings_json(raw)
+}
+
+/// Persists full settings cleanly in `%APPDATA%\CrimsonTree\settings.json`.
+pub fn save_app_settings(exe_path: str, settings: AppSettings) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let dir = std.sys.Env.var("APPDATA") ?? ""
     if !dir.is_empty() {
         let cfg_dir = "${dir}\\CrimsonTree"
         let _mk = try { std.sys.Fs.make_dir_all(cfg_dir)?; true } catch { std.sys.IoError { .. } => false }
         let cfg_path = "${cfg_dir}\\settings.json"
-        let json = if enabled { "{\"always_admin\":true}\n" } else { "{\"always_admin\":false}\n" }
-        let _wr = try { std.sys.Fs.write(cfg_path, std.bytes.of_str(json))?; true } catch { std.sys.IoError { .. } => false }
+        let json = serialize_settings_json(settings)
+        let _wr = try { std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(json).view_of())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
     }
     // Remove any legacy AppCompatFlags RUNASADMIN entry that would cause OS error 740 via CreateProcess
-    if std.os.target_os() == 2u8 && !exe_path.is_empty() {
+    if std.os.target_os() == 2u8 && !exe_path.is_empty() && settings.always_admin {
         let exe_b64 = std.enc.base64_str(std.bytes.of_str(normalize_windows_path(exe_path)).view_of(), .Standard)
         let script = "$$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exe_b64}')); $$k = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'; if (Test-Path $$k) { Remove-ItemProperty -Path $$k -Name $$p -ErrorAction SilentlyContinue }; 'OK'"
         let _ = run_ps(script)
     }
+}
+
+/// Loads persisted "Always run as Administrator" setting from `%APPDATA%\CrimsonTree\settings.json`.
+pub fn load_always_admin() -> bool needs { std.sys.Env, std.sys.Fs } {
+    load_app_settings().always_admin
 }
 
 /// Safely quotes a single Windows command-line argument for `CommandLineToArgvW` (handles trailing `\`).
@@ -257,7 +339,6 @@ pub fn quote_win_arg(raw: str) -> str {
 }
 
 /// Relaunches CrimsonTree with native Win32 UAC (`ShellExecuteExW` `"runas"`) targeting `target_path`.
-/// When `wait_for_exit` is true, stays alive until the elevated window closes so parent launchers don't see an early exit.
 pub fn relaunch_as_admin(exe_path: str, target_path: str, wait_for_exit: bool) -> bool needs { WinNative } {
     if std.os.target_os() != 2u8 || exe_path.is_empty() { return false }
     let exe_norm = normalize_windows_path(exe_path)
@@ -268,11 +349,16 @@ pub fn relaunch_as_admin(exe_path: str, target_path: str, wait_for_exit: bool) -
     WinNative.relaunch_admin(eb.view_of(), ab.view_of(), wait_flag) != 0
 }
 
-/// Queries current working directory cleanly via `std.sys.Fs` / OS fallback.
-pub fn current_dir_str() -> str needs { std.sys.Env, std.sys.Process } {
+/// Queries current working directory natively via Win32 `GetCurrentDirectoryW` (zero startup PowerShell).
+pub fn current_dir_str() -> str needs { std.sys.Env, WinNative } {
     if std.os.target_os() == 2u8 {
-        let cwd = run_ps("(Get-Location).Path")
-        if !cwd.is_empty() { return cwd }
+        let buf = std.bytes.Bytes.zeroed(4096u64)
+        let sl = buf.slice_mut(0u64, 4096u64)
+        let n = WinNative.get_cwd(mut sl)
+        if n > 0 {
+            let cwd = buf.to_str_range(0u64, n.to_u64()) ?? ""
+            if !cwd.is_empty() { return cwd }
+        }
     }
     std.sys.Env.var("PWD") ?? "."
 }
@@ -352,17 +438,25 @@ pub fn join_child_path(parent: str, child: str) -> str {
     }
 }
 
+/// Human-readable error cause with recovery hint (never exposes raw OS error codes).
 priv fn io_error_label(kind: std.sys.IoKind) -> str {
     match kind {
-        .Denied => "Access denied"
-        .NotPermitted => "Operation not permitted"
-        .NotFound => "Not found"
-        .NotDir => "Not a directory"
-        .IsDir => "Is a directory"
-        .Invalid => "Invalid path"
-        .TimedOut => "Timed out"
-        .Other { code } => "OS error ${code}"
-        _ => "I/O error"
+        .Denied | .NotPermitted => "Access denied — restart as Administrator or choose another folder"
+        .NotFound => "Path no longer exists — refresh to update"
+        .NotDir => "Expected a folder, found a file"
+        .IsDir => "Target is a folder"
+        .Invalid => "Path format not supported by this volume"
+        .TimedOut => "Drive did not respond in time — check connection and retry"
+        .Other { code } => {
+            if code == 5 || code == 13 {
+                "Access denied — restart as Administrator or choose another folder"
+            } else if code == 32 || code == 33 {
+                "File is locked by another program — close it and retry"
+            } else {
+                "Could not read item — check permissions or drive health"
+            }
+        }
+        _ => "Could not read item — check permissions or drive health"
     }
 }
 
@@ -375,6 +469,7 @@ priv fn io_is_access_denied(kind: std.sys.IoKind) -> bool {
 }
 
 pub const MAX_SCAN_DEPTH: u32 = 64u32
+pub const MAX_STORED_ERRORS: u64 = 5000u64
 
 pub struct ScanRequest {
     pub scan_id: u64
@@ -437,13 +532,11 @@ pub fn scan_worker(
         let req = try { req_ch.recv()? } catch {
             std.sync.ChannelClosed { .. } => break
         }
-        // Skip already superseded requests
         if active_gen.load(.Relaxed) != req.scan_id {
             continue
         }
         let tree = scan_directory_core(req.root_path, req.drives, req.scan_id, active_gen, upd_sink, true)
 
-        // Build filter rules and compute metrics & analytics off the UI thread
         let rules: Vec<FilterRule> = []
         if !req.filter_pattern.trim().is_empty() {
             rules.push(FilterRule {
@@ -467,6 +560,18 @@ pub fn scan_worker(
     }
 }
 
+priv fn push_scan_error(mut tree: ScanTree, fallback_path: str, move ep: str, kind: std.sys.IoKind) {
+    if tree.errors.len() < MAX_STORED_ERRORS {
+        tree.errors.push(ScanError {
+            path: if ep.is_empty() { fallback_path.clone() } else { move ep },
+            message: io_error_label(kind),
+            is_access_denied: io_is_access_denied(kind),
+        })
+    } else {
+        tree.dropped_errors += 1u64
+    }
+}
+
 priv fn build_top_preview(tree: ScanTree, root_id: u64, top_alloc: Vec<u64>, top_files: Vec<u64>, top_folders: Vec<u64>) -> Vec<PreviewFolder> {
     let out: Vec<PreviewFolder> = []
     if tree.nodes.get_view(root_id) is .Some(root) {
@@ -487,7 +592,6 @@ priv fn build_top_preview(tree: ScanTree, root_id: u64, top_alloc: Vec<u64>, top
             }
         }
     }
-    // Sort preview folders descending by allocated bytes (small list: direct children of root)
     let m = out.len()
     let i: u64 = 1u64
     while i < m {
@@ -527,13 +631,16 @@ priv fn scan_directory_core(
     let norm_root = normalize_windows_path(root_path)
     let tree = ScanTree.empty(norm_root)
 
-    // Match drive capacity stats for the scanned volume
+    // Query real volume cluster size via Win32 GetDiskFreeSpaceW, then match drive capacity stats
+    tree.cluster_size = query_volume_cluster_size(norm_root)
     let upper_root = std.text.ascii_lower_str(norm_root)
     for d in drives {
         if upper_root.starts_with(std.text.ascii_lower_str(d.path)) {
             tree.drive_total = d.total_bytes
             tree.drive_free = d.free_bytes
-            tree.cluster_size = d.cluster_size
+            if d.cluster_size >= 512u64 {
+                tree.cluster_size = d.cluster_size
+            }
             break
         }
     }
@@ -574,7 +681,6 @@ priv fn scan_directory_core(
     })
     tree.root_id = .Some(0u64)
 
-    // Explicit iterative worklist: (dir_id, top_branch_idx) where top_branch_idx tracks which root subdir owns it
     let work_id: Vec<u64> = []
     let work_branch: Vec<i64> = []
     let post_order: Vec<u64> = []
@@ -625,13 +731,7 @@ priv fn scan_directory_core(
 
         let entries = try { std.sys.Fs.list(dir_path)? } catch {
             std.sys.IoError { kind, path: ep } => {
-                if tree.errors.len() < 5000u64 {
-                    tree.errors.push(ScanError {
-                        path: if ep.is_empty() { dir_path.clone() } else { move ep },
-                        message: io_error_label(kind),
-                        is_access_denied: io_is_access_denied(kind),
-                    })
-                }
+                push_scan_error(mut tree, dir_path, move ep, kind)
                 continue
             }
         }
@@ -663,7 +763,7 @@ priv fn scan_directory_core(
                             folders: live_folders,
                             allocated: live_alloc,
                             size: live_size,
-                            errors: tree.errors.len(),
+                            errors: tree.total_errors(),
                             current_path: dir_path.clone(),
                             elapsed_ms: now_ms,
                             top_preview: move preview,
@@ -678,13 +778,7 @@ priv fn scan_directory_core(
                 .Dir => {
                     let st = try { std.sys.Fs.lstat(child_path)? } catch {
                         std.sys.IoError { kind, path: ep } => {
-                            if tree.errors.len() < 5000u64 {
-                                tree.errors.push(ScanError {
-                                    path: if ep.is_empty() { child_path.clone() } else { move ep },
-                                    message: io_error_label(kind),
-                                    is_access_denied: io_is_access_denied(kind),
-                                })
-                            }
+                            push_scan_error(mut tree, child_path, move ep, kind)
                             continue
                         }
                     }
@@ -742,13 +836,7 @@ priv fn scan_directory_core(
                 .File => {
                     let st = try { std.sys.Fs.lstat(child_path)? } catch {
                         std.sys.IoError { kind, path: ep } => {
-                            if tree.errors.len() < 5000u64 {
-                                tree.errors.push(ScanError {
-                                    path: if ep.is_empty() { child_path.clone() } else { move ep },
-                                    message: io_error_label(kind),
-                                    is_access_denied: io_is_access_denied(kind),
-                                })
-                            }
+                            push_scan_error(mut tree, child_path, move ep, kind)
                             continue
                         }
                     }
@@ -814,7 +902,6 @@ priv fn scan_directory_core(
         tree.nodes[dir_id].subdirs = move subdirs
         tree.nodes[dir_id].direct_files = move direct_files
 
-        // Emit first progress quickly as soon as root directory listing completes
         if dir_id == 0u64 && emit_progress {
             let now_ms = timer.elapsed_ms()
             last_emit_ms = now_ms
@@ -826,7 +913,7 @@ priv fn scan_directory_core(
                 folders: live_folders,
                 allocated: live_alloc,
                 size: live_size,
-                errors: tree.errors.len(),
+                errors: tree.total_errors(),
                 current_path: norm_root.clone(),
                 elapsed_ms: now_ms,
                 top_preview: move preview,
@@ -882,7 +969,6 @@ priv fn scan_directory_core(
 priv fn sort_ids_desc(mut ids: Vec<u64>, nodes: Vec<FsNode>) {
     let n = ids.len()
     if n <= 1u64 { return }
-    // Insertion / shell sort — clean and zero-allocation
     let gap = n / 2u64
     while gap > 0u64 {
         for i in gap..n {

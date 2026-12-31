@@ -2,6 +2,10 @@ namespace crimson_tree
 
 pub const ISO_SECTOR_BYTES: u64 = 2048u64
 pub const LARGE_ELEMENT_PCT_THRESHOLD: f64 = 15.0
+pub const MAX_FOLDER_NAME_LEN: u64 = 128u64
+pub const MAX_FILTER_PATTERN_LEN: u64 = 256u64
+pub const MAX_SEARCH_QUERY_LEN: u64 = 128u64
+pub const MAX_RECENT_SCANS: u64 = 8u64
 
 pub struct FsNode {
     pub id: u64
@@ -69,6 +73,7 @@ pub struct ScanTree {
     pub drive_total: u64
     pub drive_free: u64
     pub errors: Vec<ScanError>
+    pub dropped_errors: u64
     pub elapsed_ms: u64
     pub complete: bool
     pub stopped: bool
@@ -83,6 +88,7 @@ pub fn ScanTree.empty(root_path: str) -> ScanTree {
         drive_total: 0u64,
         drive_free: 0u64,
         errors: [],
+        dropped_errors: 0u64,
         elapsed_ms: 0u64,
         complete: false,
         stopped: false,
@@ -97,6 +103,10 @@ pub fn ScanTree.total_files(t: ScanTree) -> u64 {
 pub fn ScanTree.total_folders(t: ScanTree) -> u64 {
     let .Some(r) = t.root_id else { return 0u64 }
     if t.nodes.get_view(r) is .Some(n) { n.folder_count } else { 0u64 }
+}
+
+pub fn ScanTree.total_errors(t: ScanTree) -> u64 {
+    t.errors.len() + t.dropped_errors
 }
 
 pub fn ScanTree.access_denied_count(t: ScanTree) -> u64 {
@@ -123,6 +133,28 @@ pub enum SizeUnit {
     Mb,
     Kb,
     B,
+}
+
+pub fn size_unit_to_tag(u: SizeUnit) -> str {
+    match u {
+        .Auto => "auto"
+        .Tb => "tb"
+        .Gb => "gb"
+        .Mb => "mb"
+        .Kb => "kb"
+        .B => "b"
+    }
+}
+
+pub fn parse_size_unit_tag(s: str) -> SizeUnit {
+    match std.text.ascii_lower_str(s.trim()) {
+        "tb" => .Tb
+        "gb" => .Gb
+        "mb" => .Mb
+        "kb" => .Kb
+        "b" => .B
+        _ => .Auto
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -169,7 +201,7 @@ pub fn column_width(col: ColumnId) -> f32 {
         .Modified => 96.0
         .Compression | .DirLevel | .PathLen => 68.0
         .Attributes => 74.0
-        .FileType => 100.0
+        .FileType => 104.0
     }
 }
 
@@ -205,6 +237,8 @@ pub fn advanced_columns() -> Vec<ColumnId> {
     cols.push(.Files)
     cols.push(.Folders)
     cols.push(.Modified)
+    cols.push(.Compression)
+    cols.push(.FileType)
     cols
 }
 
@@ -252,18 +286,54 @@ pub struct FilterRule {
     pub pattern: str = ""
 }
 
+struct CompiledFilterRule {
+    target: FilterTarget
+    op: FilterOp
+    pattern_lower: str
+    compiled_re: Option<regex.PcreMatcher>
+    regex_valid: bool
+}
+
+priv fn compile_filter_rules(rules: Vec<FilterRule>) -> (Vec<CompiledFilterRule>, bool) {
+    let out: Vec<CompiledFilterRule> = []
+    let has_include = false
+    for r in rules {
+        let pat = r.pattern.trim()
+        if !r.enabled || pat.is_empty() || pat.len() > MAX_FILTER_PATTERN_LEN { continue }
+        if filter_op_is_include(r.op) { has_include = true }
+        let is_re = (r.op is .RegexInclude) || (r.op is .RegexExclude)
+        if is_re {
+            let compiled: Option<regex.PcreMatcher> = try {
+                .Some(regex.compile_pcre("(?i)${pat}")?)
+            } catch {
+                regex.Refused { .. } => .None
+            }
+            let ok = compiled is .Some(_)
+            out.push(CompiledFilterRule {
+                target: r.target,
+                op: r.op,
+                pattern_lower: std.text.ascii_lower_str(pat),
+                compiled_re: move compiled,
+                regex_valid: ok,
+            })
+        } else {
+            out.push(CompiledFilterRule {
+                target: r.target,
+                op: r.op,
+                pattern_lower: std.text.ascii_lower_str(pat),
+                compiled_re: .None,
+                regex_valid: true,
+            })
+        }
+    }
+    (move out, has_include)
+}
+
 pub fn compute_metrics(tree: ScanTree, rules: Vec<FilterRule>, hide_empty: bool) -> (Vec<NodeMetrics>, u64) {
     let n = tree.nodes.len()
     let metrics: Vec<NodeMetrics> = Vec.filled<NodeMetrics>(n, NodeMetrics {})
-    let has_include = false
-    let active_count: u64 = 0u64
-    for r in rules {
-        if r.enabled && !r.pattern.trim().is_empty() {
-            active_count += 1u64
-            if filter_op_is_include(r.op) { has_include = true }
-        }
-    }
-    let has_rules = active_count > 0u64
+    let (compiled, has_include) = compile_filter_rules(rules)
+    let has_rules = !compiled.is_empty()
     let excluded: u64 = 0u64
 
     // O(N) zero-recursion fast path when no filter or hide-empty rule is active
@@ -295,7 +365,12 @@ pub fn compute_metrics(tree: ScanTree, rules: Vec<FilterRule>, hide_empty: bool)
             let .Some(node) = tree.nodes.get_view(id) else { continue }
 
             if !node.is_dir {
-                let ok = if !has_rules { true } else { matches_rules(node, rules, has_include) }
+                let parent_name = if node.parent is .Some(pid) {
+                    if tree.nodes.get_view(pid) is .Some(pn) { pn.name } else { "" }
+                } else {
+                    ""
+                }
+                let ok = if !has_rules { true } else { matches_compiled_rules(node, parent_name, compiled, has_include) }
                 if ok {
                     metrics[id] = NodeMetrics {
                         size: node.size,
@@ -313,7 +388,7 @@ pub fn compute_metrics(tree: ScanTree, rules: Vec<FilterRule>, hide_empty: bool)
             }
 
             if !done {
-                if has_rules && folder_excluded(node, rules) {
+                if has_rules && folder_excluded_compiled(node, compiled) {
                     excluded += node.file_count
                     metrics[id] = NodeMetrics { visible: false }
                     continue
@@ -388,29 +463,33 @@ pub fn compute_metrics(tree: ScanTree, rules: Vec<FilterRule>, hide_empty: bool)
     (move metrics, excluded)
 }
 
-priv fn folder_excluded(node: view FsNode, rules: Vec<FilterRule>) -> bool {
+priv fn folder_excluded_compiled(node: view FsNode, rules: Vec<CompiledFilterRule>) -> bool {
     for r in rules {
-        if !r.enabled || r.pattern.trim().is_empty() || filter_op_is_include(r.op) { continue }
+        if filter_op_is_include(r.op) { continue }
         match r.target {
-            .FolderName => { if test_rule(r.op, r.pattern, node.name) { return true } }
-            .FullPath => { if test_rule(r.op, r.pattern, node.path) { return true } }
+            .FolderName => { if test_compiled_rule(r, node.name) { return true } }
+            .FullPath => { if test_compiled_rule(r, node.path) { return true } }
             _ => {}
         }
     }
     false
 }
 
-priv fn matches_rules(node: view FsNode, rules: Vec<FilterRule>, has_include: bool) -> bool {
+priv fn matches_compiled_rules(
+    node: view FsNode,
+    parent_folder_name: str,
+    rules: Vec<CompiledFilterRule>,
+    has_include: bool,
+) -> bool {
     let included = !has_include
     for r in rules {
-        if !r.enabled || r.pattern.trim().is_empty() { continue }
         let cand = match r.target {
             .FileName => node.name
-            .FolderName => node.path
+            .FolderName => parent_folder_name
             .FullPath => node.path
             .Extension => node.extension
         }
-        let hit = test_rule(r.op, r.pattern, cand)
+        let hit = test_compiled_rule(r, cand)
         if filter_op_is_include(r.op) {
             if hit { included = true }
         } else if hit {
@@ -420,25 +499,89 @@ priv fn matches_rules(node: view FsNode, rules: Vec<FilterRule>, has_include: bo
     included
 }
 
-priv fn test_rule(op: FilterOp, pat_raw: str, value: str) -> bool {
-    let pat = pat_raw.trim()
-    match op {
+priv fn test_compiled_rule(r: view CompiledFilterRule, value: str) -> bool {
+    match r.op {
         .WildcardInclude | .WildcardExclude => {
-            wildcard_match(std.text.ascii_lower_str(pat), std.text.ascii_lower_str(value))
+            wildcard_match(r.pattern_lower, std.text.ascii_lower_str(value))
         }
         .ExactInclude | .ExactExclude => {
-            std.text.ascii_lower_str(value) == std.text.ascii_lower_str(pat)
+            std.text.ascii_lower_str(value) == r.pattern_lower
         }
         .RegexInclude | .RegexExclude => {
-            regex_matches_ci(pat, value)
+            if !r.regex_valid { return false }
+            if r.compiled_re is .Some(re) {
+                let bytes = std.bytes.of_str(value)
+                re.is_match(bytes.view_of())
+            } else {
+                false
+            }
         }
     }
 }
 
 pub fn regex_matches_ci(pattern: str, text: str) -> bool {
-    let re_res = try { regex.compile_pcre("(?i)${pattern}")? } catch { regex.Refused { .. } => return false }
+    let pat = pattern.trim()
+    if pat.is_empty() || pat.len() > MAX_FILTER_PATTERN_LEN { return false }
+    let re_res = try { regex.compile_pcre("(?i)${pat}")? } catch { regex.Refused { .. } => return false }
     let bytes = std.bytes.of_str(text)
     re_res.is_match(bytes.view_of())
+}
+
+pub fn validate_filter_pattern(pattern: str, is_regex: bool) -> bool {
+    let pat = pattern.trim()
+    if pat.len() > MAX_FILTER_PATTERN_LEN { return false }
+    for i in 0..pat.len() {
+        if pat.byte(i) < 32u8 { return false }
+    }
+    if is_regex && !pat.is_empty() {
+        let ok = try { let _ = regex.compile_pcre("(?i)${pat}")?; true } catch { regex.Refused { .. } => false }
+        return ok
+    }
+    true
+}
+
+pub fn sanitize_search_query(raw: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let count: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 { continue }
+        if count >= MAX_SEARCH_QUERY_LEN { break }
+        out.push(b)
+        count += 1u64
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+pub fn validate_cli_path(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 4096u64 { return false }
+    for i in 0..t.len() {
+        if t.byte(i) < 32u8 { return false }
+    }
+    true
+}
+
+/// Returns true only for Windows protected system roots/directories where UAC elevation prevents skipped folders.
+pub fn is_protected_system_path(path: str) -> bool {
+    let norm = std.text.ascii_lower_str(path.replace("/", "\\").trim())
+    if norm.is_empty() { return false }
+    // Drive root such as "c:\" or "c:"
+    if norm.len() == 2u64 && norm.byte(1u64) == 58u8 { return true }
+    if norm.len() == 3u64 && norm.byte(1u64) == 58u8 && norm.byte(2u64) == 92u8 { return true }
+    // Strip drive letter prefix "x:" to inspect well-known Windows protected directories
+    let rel = if norm.len() >= 3u64 && norm.byte(1u64) == 58u8 && norm.byte(2u64) == 92u8 {
+        norm[2u64..norm.len()].clone()
+    } else {
+        norm
+    }
+    rel == "\\windows" || rel.starts_with("\\windows\\")
+        || rel == "\\program files" || rel.starts_with("\\program files\\")
+        || rel == "\\program files (x86)" || rel.starts_with("\\program files (x86)\\")
+        || rel == "\\programdata" || rel.starts_with("\\programdata\\")
+        || rel == "\\recovery" || rel.starts_with("\\recovery\\")
+        || rel == "\\system volume information" || rel.starts_with("\\system volume information\\")
+        || rel == "\\$$recycle.bin" || rel.starts_with("\\$$recycle.bin\\")
 }
 
 /// Iterative O(N*M) wildcard matcher supporting `*` and `?` (ReDoS-safe).
@@ -478,18 +621,45 @@ pub fn round_up_block(bytes: u64, block: u64) -> u64 {
     if rem == 0u64 { bytes } else { bytes + (block - rem) }
 }
 
-pub fn format_count(n: u64) -> str {
+pub fn format_count_loc(n: u64, locale: Locale) -> str {
     let raw = "${n}"
     let len = raw.len()
     if len <= 3u64 { return raw }
+    let sep = if locale is .De { "." } else { "," }
     let out = ""
     for i in 0..len {
         if i > 0u64 && ((len - i) % 3u64) == 0u64 {
-            out.push(",")
+            out.push(sep)
         }
         out.push(raw[i..(i + 1u64)])
     }
     out
+}
+
+pub fn format_count(n: u64) -> str {
+    format_count_loc(n, .En)
+}
+
+pub fn format_fixed_loc(val: f64, decimals: u64, locale: Locale) -> str {
+    let d = if decimals > 3u64 { 3u64 } else { decimals }
+    let v = if val < 0.0 { 0.0 } else { val }
+    let scale: u64 = match d {
+        0u64 => 1u64
+        1u64 => 10u64
+        2u64 => 100u64
+        _ => 1000u64
+    }
+    let scaled = (v * scale.to_f64() + 0.5).to_u64()
+    if d == 0u64 { return format_count_loc(scaled, locale) }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let frac_s = "${frac}"
+    let pad = ""
+    while pad.len() + frac_s.len() < d {
+        pad.push("0")
+    }
+    let dec_sep = if locale is .De { "," } else { "." }
+    "${format_count_loc(whole, locale)}${dec_sep}${pad}${frac_s}"
 }
 
 pub fn format_fixed(val: f64, decimals: u64) -> str {
@@ -513,7 +683,7 @@ pub fn format_fixed(val: f64, decimals: u64) -> str {
     "${whole}.${pad}${frac_s}"
 }
 
-pub fn format_size(bytes: u64, unit: SizeUnit, decimals: u64) -> str {
+pub fn format_size_loc(bytes: u64, unit: SizeUnit, decimals: u64, locale: Locale) -> str {
     let kb: f64 = 1024.0
     let mb: f64 = 1048576.0
     let gb: f64 = 1073741824.0
@@ -521,30 +691,38 @@ pub fn format_size(bytes: u64, unit: SizeUnit, decimals: u64) -> str {
     let b = bytes.to_f64()
 
     match unit {
-        .B => "${format_count(bytes)} B"
-        .Kb => "${format_fixed(b / kb, decimals)} KB"
-        .Mb => "${format_fixed(b / mb, decimals)} MB"
-        .Gb => "${format_fixed(b / gb, decimals)} GB"
-        .Tb => "${format_fixed(b / tb, decimals)} TB"
+        .B => "${format_count_loc(bytes, locale)} B"
+        .Kb => "${format_fixed_loc(b / kb, decimals, locale)} KB"
+        .Mb => "${format_fixed_loc(b / mb, decimals, locale)} MB"
+        .Gb => "${format_fixed_loc(b / gb, decimals, locale)} GB"
+        .Tb => "${format_fixed_loc(b / tb, decimals, locale)} TB"
         .Auto => {
             if b >= tb {
-                "${format_fixed(b / tb, decimals)} TB"
+                "${format_fixed_loc(b / tb, decimals, locale)} TB"
             } else if b >= gb {
-                "${format_fixed(b / gb, decimals)} GB"
+                "${format_fixed_loc(b / gb, decimals, locale)} GB"
             } else if b >= mb {
-                "${format_fixed(b / mb, decimals)} MB"
+                "${format_fixed_loc(b / mb, decimals, locale)} MB"
             } else if b >= kb {
-                "${format_fixed(b / kb, decimals)} KB"
+                "${format_fixed_loc(b / kb, decimals, locale)} KB"
             } else {
-                "${format_count(bytes)} B"
+                "${format_count_loc(bytes, locale)} B"
             }
         }
     }
 }
 
-pub fn format_percent(pct: f64) -> str {
+pub fn format_size(bytes: u64, unit: SizeUnit, decimals: u64) -> str {
+    format_size_loc(bytes, unit, decimals, .En)
+}
+
+pub fn format_percent_loc(pct: f64, locale: Locale) -> str {
     let c = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
-    "${format_fixed(c, 1u64)}%"
+    "${format_fixed_loc(c, 1u64, locale)}%"
+}
+
+pub fn format_percent(pct: f64) -> str {
+    format_percent_loc(pct, .En)
 }
 
 pub fn format_date_from_epoch(epoch_secs: i64) -> str {
@@ -578,10 +756,12 @@ pub fn avg_file_size(size: u64, files: u64) -> u64 {
     if files == 0u64 { 0u64 } else { size / files }
 }
 
-/// Validates a new single directory name against path traversal and Windows reserved names.
+/// Validates a new single directory name against length limit, path traversal, and Windows reserved names.
 pub fn validate_folder_name(name: str) -> bool {
     let trimmed = name.trim()
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." { return false }
+    if trimmed.is_empty() || trimmed.len() > MAX_FOLDER_NAME_LEN || trimmed == "." || trimmed == ".." {
+        return false
+    }
     if trimmed.ends_with(".") || trimmed.ends_with(" ") { return false }
     for i in 0..trimmed.len() {
         let b = trimmed.byte(i)
@@ -597,5 +777,185 @@ pub fn validate_folder_name(name: str) -> bool {
         | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
         | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9" => false
         _ => true
+    }
+}
+
+pub struct AppSettings {
+    pub always_admin: bool = false
+    pub language_preference: LanguagePreference = .Auto
+    pub advanced_mode: bool = false
+    pub spacious: bool = false
+    pub bold_large: bool = true
+    pub show_files_in_tree: bool = true
+    pub size_unit: SizeUnit = .Auto
+    pub treemap_opts: TreemapOptions = TreemapOptions {}
+    pub recent_scans: Vec<str> = []
+}
+
+pub fn AppSettings.defaults() -> AppSettings {
+    AppSettings {}
+}
+
+priv fn bool_json(b: bool) -> str { if b { "true" } else { "false" } }
+
+pub fn serialize_settings_json(s: AppSettings) -> str {
+    let lang = match s.language_preference {
+        .Auto => "auto"
+        .En => "en"
+        .De => "de"
+    }
+    let dock = if s.treemap_opts.dock is .Bottom { "bottom" } else { "right" }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\n")
+    out.push_str("  \"always_admin\": ${bool_json(s.always_admin)},\n")
+    out.push_str("  \"language_preference\": \"${lang}\",\n")
+    out.push_str("  \"advanced_mode\": ${bool_json(s.advanced_mode)},\n")
+    out.push_str("  \"spacious\": ${bool_json(s.spacious)},\n")
+    out.push_str("  \"bold_large\": ${bool_json(s.bold_large)},\n")
+    out.push_str("  \"show_files_in_tree\": ${bool_json(s.show_files_in_tree)},\n")
+    out.push_str("  \"size_unit\": \"${size_unit_to_tag(s.size_unit)}\",\n")
+    out.push_str("  \"treemap_opts\": {\n")
+    out.push_str("    \"visible\": ${bool_json(s.treemap_opts.visible)},\n")
+    out.push_str("    \"dock\": \"${dock}\",\n")
+    out.push_str("    \"detail_level\": ${s.treemap_opts.detail_level},\n")
+    out.push_str("    \"show_single_files\": ${bool_json(s.treemap_opts.show_single_files)},\n")
+    out.push_str("    \"show_hierarchy\": ${bool_json(s.treemap_opts.show_hierarchy)},\n")
+    out.push_str("    \"show_legend\": ${bool_json(s.treemap_opts.show_legend)},\n")
+    out.push_str("    \"show_labels\": ${bool_json(s.treemap_opts.show_labels)},\n")
+    out.push_str("    \"show_free_space\": ${bool_json(s.treemap_opts.show_free_space)}\n")
+    out.push_str("  },\n")
+    out.push_str("  \"recent_scans\": [")
+    let limit = if s.recent_scans.len() > MAX_RECENT_SCANS { MAX_RECENT_SCANS } else { s.recent_scans.len() }
+    for i in 0..limit {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(json_quote(s.recent_scans[i]))
+    }
+    out.push_str("]\n}\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn parse_settings_json(raw: str) -> AppSettings {
+    let s = AppSettings.defaults()
+    if raw.trim().is_empty() { return s }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return s }
+    if !(kind is std.json.Kind.Object) { return s }
+
+    loop {
+        let next_f = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next_f else { break }
+        let key = try { std.text.from_utf8(f.key_raw.to_vec())? } catch { std.Malformed { .. } => continue }
+        let fv = f.value
+        match key {
+            "always_admin" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { s.always_admin = v }
+            }
+            "language_preference" => {
+                let opt: Option<str> = try { .Some(fv.as_str()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) {
+                    s.language_preference = match std.text.ascii_lower_str(v.trim()) {
+                        "de" => .De
+                        "en" => .En
+                        _ => .Auto
+                    }
+                }
+            }
+            "advanced_mode" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { s.advanced_mode = v }
+            }
+            "spacious" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { s.spacious = v }
+            }
+            "bold_large" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { s.bold_large = v }
+            }
+            "show_files_in_tree" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { s.show_files_in_tree = v }
+            }
+            "size_unit" => {
+                let opt: Option<str> = try { .Some(fv.as_str()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { s.size_unit = parse_size_unit_tag(v) }
+            }
+            "treemap_opts" => {
+                parse_treemap_opts_cursor(mut fv, mut s.treemap_opts)
+            }
+            "recent_scans" => {
+                let ak = try { fv.kind()? } catch { std.json.Bad { .. } => continue }
+                if ak is std.json.Kind.Array {
+                    let list: Vec<str> = []
+                    loop {
+                        let next_el = try { fv.next_elem()? } catch { std.json.Bad { .. } => break }
+                        let .Some(el) = next_el else { break }
+                        if list.len() >= MAX_RECENT_SCANS { break }
+                        let p_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                        if p_opt is .Some(p) {
+                            if validate_cli_path(p) {
+                                list.push(move p)
+                            }
+                        }
+                    }
+                    s.recent_scans = move list
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+priv fn parse_treemap_opts_cursor(mut cur: std.json.Cursor, mut opts: TreemapOptions) {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if !(kind is std.json.Kind.Object) { return }
+    loop {
+        let next_f = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next_f else { break }
+        let key = try { std.text.from_utf8(f.key_raw.to_vec())? } catch { std.Malformed { .. } => continue }
+        let fv = f.value
+        match key {
+            "visible" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { opts.visible = v }
+            }
+            "dock" => {
+                let opt: Option<str> = try { .Some(fv.as_str()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) {
+                    opts.dock = if std.text.ascii_lower_str(v) == "bottom" { .Bottom } else { .Right }
+                }
+            }
+            "detail_level" => {
+                let opt: Option<u64> = try { .Some(fv.as_u64()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) {
+                    let clamped = if v < 1u64 { 1u64 } else if v > 6u64 { 6u64 } else { v }
+                    opts.detail_level = clamped.to_u32()
+                }
+            }
+            "show_single_files" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { opts.show_single_files = v }
+            }
+            "show_hierarchy" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { opts.show_hierarchy = v }
+            }
+            "show_legend" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { opts.show_legend = v }
+            }
+            "show_labels" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { opts.show_labels = v }
+            }
+            "show_free_space" => {
+                let opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(v) { opts.show_free_space = v }
+            }
+            _ => {}
+        }
     }
 }

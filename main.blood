@@ -11,7 +11,7 @@ struct CliArgs {
     initial_path: str
 }
 
-priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, WinNative } {
     let args = std.os.args()
     let screenshot: Option<str> = .None
     let screenshot_roots: Option<str> = .None
@@ -22,22 +22,27 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     while i < args.len() {
         let a = args[i]
         if a == "--screenshot" && i + 1u64 < args.len() {
-            screenshot = .Some(args[i + 1u64].clone())
+            let p = args[i + 1u64].clone()
+            if validate_cli_path(p) { screenshot = .Some(move p) }
             i += 2u64
             continue
         } else if a.starts_with("--screenshot=") {
-            screenshot = .Some(a[13u64..a.len()].clone())
+            let p = a[13u64..a.len()].clone()
+            if validate_cli_path(p) { screenshot = .Some(move p) }
         } else if a == "--screenshot-roots" && i + 1u64 < args.len() {
-            screenshot_roots = .Some(args[i + 1u64].clone())
+            let p = args[i + 1u64].clone()
+            if validate_cli_path(p) { screenshot_roots = .Some(move p) }
             i += 2u64
             continue
         } else if a == "--screenshot-view" && i + 2u64 < args.len() {
-            screenshot_view = .Some((args[i + 1u64].clone(), args[i + 2u64].clone()))
+            let vname = args[i + 1u64].clone()
+            let p = args[i + 2u64].clone()
+            if validate_cli_path(p) { screenshot_view = .Some((move vname, move p)) }
             i += 3u64
             continue
         } else if a == "--no-auto-elevate" {
             no_auto_elevate = true
-        } else if !a.starts_with("-") && initial is .None {
+        } else if !a.starts_with("-") && initial is .None && validate_cli_path(a) {
             let exists = try { std.sys.Fs.exists(a)? } catch { std.sys.IoError { .. } => false }
             if exists {
                 initial = .Some(a.clone())
@@ -56,7 +61,6 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
 }
 
 priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
-    // Unified Windows 11 typography: Segoe UI Variable for display + body, tabular mono only for numbers
     let ok_disp = sh.font(FACE_DISPLAY, "Segoe UI Variable Display", 3u8)
     if !ok_disp { let _ = sh.font(FACE_DISPLAY, "Segoe UI", 3u8) }
     let ok_mono = sh.font(FACE_UI_MONO, "Cascadia Mono", 0u8)
@@ -97,6 +101,16 @@ priv fn load_logo_image(mut sh: ui.Window, base_dir: str) -> ui.ImageId needs { 
     sh.upload_image(fb.view_of(), 64u64, 64u64)
 }
 
+priv fn sync_window_size(sh: ui.Window, mut app: AppState) needs { ui.WindowHost } {
+    let ps = sh.pixel_size()
+    let sc = sh.ui_scale()
+    let sc_safe = if sc > 0.1 { sc } else { 1.0 }
+    if ps.w > 100u32 && ps.h > 100u32 {
+        app.win_w = ps.w.to_f32() / sc_safe
+        app.win_h = ps.h.to_f32() / sc_safe
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, WinNative } {
         let cli = parse_cli()
@@ -104,9 +118,6 @@ pub fn main() -> u8 {
         let base_dir = std.sys.Env.var("CRIMSON_APP_DIR") ?? (parent_dir_path(exe_path) ?? current_dir_str())
         let is_shot = (cli.screenshot is .Some(_)) || (cli.screenshot_roots is .Some(_)) || (cli.screenshot_view is .Some(_))
 
-        // If user enabled "Always run as Administrator", elevate cleanly via Win32 ShellExecuteExW
-        // and WAIT for the elevated window to close so parent launchers never see an immediate exit.
-        // If user cancels UAC, fall through and open the non-elevated window normally.
         if !is_shot && !cli.no_auto_elevate && load_always_admin() && !is_running_as_admin() {
             if relaunch_as_admin(exe_path, cli.initial_path, true) {
                 return 0u8
@@ -125,6 +136,7 @@ pub fn main() -> u8 {
 
         if !is_shot {
             apply_window_icon(base_dir)
+            let _ = enable_window_file_drop()
         }
         register_fonts(mut sh)
         let logo_img = load_logo_image(mut sh, base_dir)
@@ -144,10 +156,26 @@ pub fn main() -> u8 {
                     app.context_node = app.tree.root_id
                 }
                 "settings" => app.settings_open = true
-                "admin" => app.pre_scan_admin_path = .Some("C:\\")
+                "admin" => app.pre_scan_admin_path = .Some("C:\\Windows")
                 "top100" => app.active_tab = .TopFiles
                 "filetypes" => app.active_tab = .FileTypes
                 "age" => { app.advanced_mode = true; app.active_tab = .Age }
+                "duplicates" => {
+                    app.advanced_mode = true
+                    app.active_tab = .Duplicates
+                    app.dup_report = .Some(find_duplicates(app.tree, app.metrics))
+                }
+                "treemap_hover" => {
+                    app.treemap_opts.visible = true
+                    app.treemap_hover_idx = .Some(0u64)
+                    app.treemap_hover_x = 92.0
+                    app.treemap_hover_y = 78.0
+                }
+                "newfolder_err" => {
+                    app.new_folder_parent = .Some(app.tree.root_path.clone())
+                    app.new_folder_input = "CON"
+                    app.new_folder_error = app.i18n.t("dialogs.newFolderInvalid")
+                }
                 _ => {}
             }
             for _ in 0..4u64 {
@@ -163,7 +191,6 @@ pub fn main() -> u8 {
             if parent_dir_path(shot_path) is .Some(pdir) {
                 let _mk = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
             }
-            // Preview live Crimson Roots scanning state for visual verification
             app.scanning = true
             app.scan_prog_allocated = 164200000000u64
             app.scan_prog_files = 148320u64
@@ -198,10 +225,14 @@ pub fn main() -> u8 {
             return if ok { 0u8 } else { 3u8 }
         }
 
-        // Background scanner worker + lock-free channels so large drives (C:\) never freeze Windows
+        // Dedicated background workers for scanning and streaming SHA-256 duplicate detection
         let req_ch = std.sync.Channel.unbounded<ScanRequest>()
         let upd_ch = std.sync.Channel.unbounded<ScanUpdate>()
         let active_gen = std.sync.Atomic.new<u64>(0u64)
+
+        let dup_req_ch = std.sync.Channel.unbounded<DupRequest>()
+        let dup_upd_ch = std.sync.Channel.unbounded<DupUpdate>()
+        let dup_gen = std.sync.Atomic.new<u64>(0u64)
 
         scope {
             let worker = fork {
@@ -209,8 +240,13 @@ pub fn main() -> u8 {
                 defer std.sync.Sink.release(move upd_sink)
                 scan_worker(req_ch, upd_sink, active_gen)
             }
+            let dworker = fork {
+                let dup_sink = dup_upd_ch.sink()
+                defer std.sync.Sink.release(move dup_sink)
+                dup_worker(dup_req_ch, dup_sink, dup_gen)
+            }
 
-            // Present initial frame immediately (window responds in < 100 ms)
+            sync_window_size(sh, mut app)
             let init_kind = scene.step_with(app, mut sh, text, draw_app)
             if !(init_kind is ui.engine.FrameKind.Idle) {
                 let _ = sh.present(mut scene, init_kind, scene.wants_frame())
@@ -223,7 +259,7 @@ pub fn main() -> u8 {
             let open = true
             let frame_timer = std.time.Timer.start()
             while open {
-                // 1. Dispatch any pending scan request or cancellation immediately
+                // 1. Dispatch pending scan or cancellation
                 if app.cancel_requested {
                     app.cancel_requested = false
                     active_gen.store(0u64, .SeqCst)
@@ -242,8 +278,26 @@ pub fn main() -> u8 {
                     scene.invalidate()
                 }
 
-                // 2. Drain non-blocking background scan progress & completion updates
+                // 2. Dispatch pending background duplicate hashing or cancellation
+                if app.dup_cancel_requested {
+                    app.dup_cancel_requested = false
+                    dup_gen.store(0u64, .SeqCst)
+                }
+                let pending_dup = std.mem.replace(mut app.pending_dup_req, .None)
+                if pending_dup is .Some(dreq) {
+                    dup_gen.store(dreq.job_id, .SeqCst)
+                    let _ = dup_req_ch.try_send(move dreq)
+                    scene.invalidate()
+                }
+
+                // 3. Poll drag-and-drop folders dropped onto the window
                 let got_update = false
+                if poll_window_dropped_path() is .Some(dropped) {
+                    app.handle_dropped_folder(dropped)
+                    got_update = true
+                }
+
+                // 4. Drain non-blocking background scan & duplicate updates
                 loop {
                     match upd_ch.try_recv() {
                         .Ok(upd) => {
@@ -254,8 +308,25 @@ pub fn main() -> u8 {
                         .Err(_) => break
                     }
                 }
+                loop {
+                    match dup_upd_ch.try_recv() {
+                        .Ok(dupd) => {
+                            if app.apply_dup_update(move dupd) {
+                                got_update = true
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
 
-                // 3. Poll window & user input events (16 ms tick keeps UI 60 FPS during full-drive scans)
+                // 5. Auto-dismiss expired toast notifications (3.6 s) & sync live window size
+                let now_ms = frame_timer.elapsed_ms()
+                if app.tick_toast(now_ms) {
+                    got_update = true
+                }
+                sync_window_size(sh, mut app)
+
+                // 6. Poll window & user input events (16 ms tick keeps UI 60 FPS)
                 open = {
                     let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
                     sh.poll_inputs_with(16u64, mut into, mut scene, mut app, text, draw_app, |mut a, move m, move c| {
@@ -263,30 +334,36 @@ pub fn main() -> u8 {
                     })
                 }
 
-                // 4. Advance real-time Crimson Roots animation & force redraw while scanning or on updates
+                // 7. Advance animation & render
                 if open {
                     if app.scanning {
                         app.scan_anim_ms = frame_timer.elapsed_ms()
                         scene.invalidate()
-                    } else if got_update {
+                    } else if app.dup_scanning || got_update {
                         scene.invalidate()
                     }
                     let kind = scene.step_with(app, mut sh, text, draw_app)
                     if !(kind is ui.engine.FrameKind.Idle) {
-                        let _ = sh.present(mut scene, kind, app.scanning || scene.wants_frame())
+                        let _ = sh.present(mut scene, kind, app.scanning || app.dup_scanning || scene.wants_frame())
                     }
                 }
             }
 
-            // Cleanly cancel any in-flight scan and join the background worker before exit
+            // Cleanly cancel in-flight workers and join before exit
             active_gen.store(0u64, .SeqCst)
+            dup_gen.store(0u64, .SeqCst)
             std.sync.Channel.close(req_ch)
+            std.sync.Channel.close(dup_req_ch)
             std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move dworker)
         }
 
         std.sync.Channel.release(move req_ch)
         std.sync.Channel.release(move upd_ch)
+        std.sync.Channel.release(move dup_req_ch)
+        std.sync.Channel.release(move dup_upd_ch)
         let _ = std.sync.Atomic.into_inner(move active_gen)
+        let _ = std.sync.Atomic.into_inner(move dup_gen)
         0u8
     }
 }

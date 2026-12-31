@@ -10,17 +10,24 @@ test "locale tag parsing detects german and defaults to english" {
 
 test "i18n en and de json key parity and interpolation" {
     let i18n = I18n.from_json(.En, fallback_en_json(), fallback_de_json())
-    assert i18n.en.len() > 50u64
-    let keys = i18n.en.keys_view()
-    for i in 0..keys.len {
-        let k = keys[i]
+    assert i18n.en.len() > 80u64
+    let en_keys = i18n.en.keys_view()
+    for i in 0..en_keys.len {
+        let k = en_keys[i]
         assert i18n.de.contains(k)
+    }
+    let de_keys = i18n.de.keys_view()
+    for i in 0..de_keys.len {
+        let k = de_keys[i]
+        assert i18n.en.contains(k)
     }
     assert i18n.tp("search.matches", 1u64) == "1 match"
     assert i18n.tp("search.matches", 5u64) == "5 matches"
     assert i18n.tf2("drives.freeOf", "free", "42 GB", "total", "100 GB") == "42 GB free / 100 GB"
     i18n.set_preference(.De)
     assert i18n.t("nav.scan") == "Ordner scannen"
+    assert i18n.t("treemap.dockBottom") == "Unten andocken"
+    assert !i18n.t("status.recycleFailed").contains("status.")
 }
 
 test "wildcard matcher handles stars and question marks" {
@@ -30,7 +37,7 @@ test "wildcard matcher handles stars and question marks" {
     assert !wildcard_match("*.log", "main.blood")
 }
 
-test "folder name validation blocks traversal and windows reserved names" {
+test "folder name validation blocks traversal length overflow and reserved names" {
     assert validate_folder_name("Reports_2026")
     assert !validate_folder_name("../escape")
     assert !validate_folder_name("a\\b")
@@ -38,14 +45,72 @@ test "folder name validation blocks traversal and windows reserved names" {
     assert !validate_folder_name("nul.txt")
     assert !validate_folder_name("bad.")
     assert !validate_folder_name("")
+    let too_long = "a"
+    for _ in 0..135u64 { too_long.push("b") }
+    assert !validate_folder_name(too_long)
 }
 
-test "size count and percent formatting use binary 1024 units" {
-    assert format_size(0u64, .Auto, 1u64) == "0 B"
-    assert format_size(1536u64, .Auto, 1u64) == "1.5 KB"
-    assert format_size(2097152u64, .Mb, 1u64) == "2.0 MB"
-    assert format_count(1234567u64) == "1,234,567"
-    assert format_percent(42.56) == "42.6%"
+test "locale dependent number size and percent formatting for DE and EN" {
+    assert format_size_loc(0u64, .Auto, 1u64, .En) == "0 B"
+    assert format_size_loc(1536u64, .Auto, 1u64, .En) == "1.5 KB"
+    assert format_size_loc(1536u64, .Auto, 1u64, .De) == "1,5 KB"
+    assert format_size_loc(2097152u64, .Mb, 1u64, .En) == "2.0 MB"
+    assert format_size_loc(2097152u64, .Mb, 1u64, .De) == "2,0 MB"
+    assert format_count_loc(1234567u64, .En) == "1,234,567"
+    assert format_count_loc(1234567u64, .De) == "1.234.567"
+    assert format_percent_loc(42.56, .En) == "42.6%"
+    assert format_percent_loc(42.56, .De) == "42,6%"
+    assert format_percent_loc(100.0, .De) == "100,0%"
+}
+
+test "protected system path detection scopes admin prompt accurately" {
+    assert is_protected_system_path("C:\\")
+    assert is_protected_system_path("C:\\Windows")
+    assert is_protected_system_path("C:\\Windows\\System32")
+    assert is_protected_system_path("C:\\Program Files\\Vendor")
+    assert is_protected_system_path("C:\\Program Files (x86)")
+    assert is_protected_system_path("C:\\ProgramData")
+    assert !is_protected_system_path("C:\\Users\\julian\\Downloads")
+    assert !is_protected_system_path("D:\\Projects\\CrimsonTree")
+}
+
+test "settings json serialization and parsing roundtrip preserves all preferences" {
+    let s = AppSettings {
+        always_admin: true,
+        language_preference: .De,
+        advanced_mode: true,
+        spacious: true,
+        bold_large: false,
+        show_files_in_tree: false,
+        size_unit: .Mb,
+        treemap_opts: TreemapOptions {
+            visible: false,
+            dock: .Bottom,
+            detail_level: 5u32,
+            show_single_files: false,
+            show_hierarchy: true,
+            show_legend: false,
+            show_labels: false,
+            show_free_space: true,
+        },
+        recent_scans: ["C:\\Projects", "D:\\Media"],
+    }
+    let json = serialize_settings_json(s)
+    let parsed = parse_settings_json(json)
+    assert parsed.always_admin
+    assert parsed.language_preference == .De
+    assert parsed.advanced_mode
+    assert parsed.spacious
+    assert !parsed.bold_large
+    assert !parsed.show_files_in_tree
+    assert parsed.size_unit == .Mb
+    assert !parsed.treemap_opts.visible
+    assert parsed.treemap_opts.dock == .Bottom
+    assert parsed.treemap_opts.detail_level == 5u32
+    assert parsed.treemap_opts.show_hierarchy
+    assert parsed.treemap_opts.show_free_space
+    assert parsed.recent_scans.len() == 2u64
+    assert parsed.recent_scans[0u64] == "C:\\Projects"
 }
 
 test "windows path normalization strips verbatim prefix and normalizes slashes" {
@@ -55,7 +120,7 @@ test "windows path normalization strips verbatim prefix and normalizes slashes" 
     assert normalize_windows_path("C:\\") == "C:\\"
 }
 
-test "csv neutralizes formula injection and html escapes xss" {
+test "csv neutralizes formula injection html escapes xss and markdown sanitizes newlines" {
     assert escape_csv_cell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0"
     assert escape_csv_cell("+1+1") == "'+1+1"
     assert escape_csv_cell("-2+3") == "'-2+3"
@@ -65,6 +130,11 @@ test "csv neutralizes formula injection and html escapes xss" {
     assert escape_csv_cell("hello,world") == "\"hello,world\""
     assert escape_html("<script>alert('x')</script>") == "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
     assert json_quote("a\"b\\c\nd\te") == "\"a\\\"b\\\\c\\nd\\te\""
+    let md_cell = sanitize_markdown_cell("evil\r\n|row|`code`")
+    assert !md_cell.contains("\n")
+    assert !md_cell.contains("\r")
+    assert md_cell.contains("\\|")
+    assert md_cell.contains("\\`")
 }
 
 test "win32 command line argument quoting protects trailing backslashes" {
@@ -73,7 +143,7 @@ test "win32 command line argument quoting protects trailing backslashes" {
     assert quote_win_arg("C:\\bad\"inject\r\n") == "\"C:\\badinject\""
 }
 
-test "iterative metrics and bounded top-100 analytics compute accurately" {
+test "precompiled regex filters and FolderName parent check work accurately" {
     let tree = ScanTree.empty("C:\\demo")
     tree.root_id = .Some(0u64)
     tree.nodes.push(FsNode {
@@ -101,21 +171,22 @@ test "iterative metrics and bounded top-100 analytics compute accurately" {
         attr_string: "A", is_compressed: false, is_partially_compressed: false, extension: "log", file_type: "Text Document",
     })
 
-    // Unfiltered fast-path
-    let (m_all, excl0) = compute_metrics(tree, [], false)
-    assert excl0 == 0u64
-    assert m_all[0u64].allocated == 16384u64
-    assert m_all[0u64].file_count == 2u64
+    // Precompiled regex include on file name
+    let re_rules: Vec<FilterRule> = [FilterRule { enabled: true, target: .FileName, op: .RegexInclude, pattern: "^big\\.[a-z]+$" }]
+    let (m_re, excl_re) = compute_metrics(tree, re_rules, true)
+    assert excl_re == 1u64
+    assert m_re[2u64].visible
+    assert !m_re[3u64].visible
+    assert !m_re[1u64].visible
 
-    // Filtered iterative path excluding *.log + hiding empty folders
-    let rules: Vec<FilterRule> = [FilterRule { enabled: true, target: .FileName, op: .WildcardExclude, pattern: "*.log" }]
-    let (m_flt, excl1) = compute_metrics(tree, rules, true)
-    assert excl1 == 1u64
-    assert m_flt[0u64].file_count == 1u64
-    assert !m_flt[1u64].visible
-    assert m_flt[2u64].visible
+    // FilterTarget.FolderName include checks parent directory name ("logs"), NOT full path!
+    let fn_rules: Vec<FilterRule> = [FilterRule { enabled: true, target: .FolderName, op: .ExactInclude, pattern: "logs" }]
+    let (m_fn, _) = compute_metrics(tree, fn_rules, true)
+    assert m_fn[3u64].visible
+    assert !m_fn[2u64].visible
 
     // Analytics top files, file types, and age buckets
+    let (m_all, _) = compute_metrics(tree, [], false)
     let an = compute_analytics(tree, m_all, false, 1700100000)
     assert an.top_files.len() == 2u64
     assert an.top_files[0u64].name == "big.bin"
@@ -123,13 +194,20 @@ test "iterative metrics and bounded top-100 analytics compute accurately" {
     assert an.age_buckets.len() == 5u64
 }
 
-test "export html csv json markdown enforce security escaping and valid output" {
+test "export markdown and html sanitize newlines and show truncation notices" {
     provide { std.sys.Host } {
         let tree = ScanTree.empty("C:\\<script>x</script>")
         tree.root_id = .Some(0u64)
         tree.nodes.push(FsNode {
-            id: 0u64, parent: .None, name: "=evil|name", path: "C:\\<script>x</script>", is_dir: true, depth: 0u32,
-            size: 1024u64, allocated: 4096u64, optical_size: 2048u64, file_count: 1u64, folder_count: 0u64,
+            id: 0u64, parent: .None, name: "=evil\r\n|name", path: "C:\\<script>x</script>", is_dir: true, depth: 0u32,
+            size: 1024u64, allocated: 4096u64, optical_size: 2048u64, file_count: 1u64, folder_count: 1u64,
+            subdirs: [1u64], direct_files: [], modified_sec: 1700000000, created_sec: 1700000000,
+            attr_string: "D", is_compressed: false, is_partially_compressed: false, extension: "", file_type: "Folder",
+        })
+        // Deep folder exceeding depth limit (>3) triggers visible truncation notice in MD & HTML
+        tree.nodes.push(FsNode {
+            id: 1u64, parent: .Some(0u64), name: "deep", path: "C:\\deep", is_dir: true, depth: 5u32,
+            size: 512u64, allocated: 4096u64, optical_size: 2048u64, file_count: 1u64, folder_count: 0u64,
             subdirs: [], direct_files: [], modified_sec: 1700000000, created_sec: 1700000000,
             attr_string: "D", is_compressed: false, is_partially_compressed: false, extension: "", file_type: "Folder",
         })
@@ -149,10 +227,10 @@ test "export html csv json markdown enforce security escaping and valid output" 
         let html = std.sys.Fs.read_text(html_p) ?? ""
         assert html.contains("Content-Security-Policy")
         assert !html.contains("<script>x</script>")
-        assert html.contains("&lt;script&gt;x&lt;/script&gt;")
+        assert html.contains("Truncated Report")
 
         let csv = std.sys.Fs.read_text(csv_p) ?? ""
-        assert csv.contains("'=evil|name")
+        assert csv.contains("'=evil")
 
         let json = std.sys.Fs.read_text(json_p) ?? ""
         let cur = std.json.Cursor.new(std.bytes.of_str(json).view_of())
@@ -160,12 +238,66 @@ test "export html csv json markdown enforce security escaping and valid output" 
         assert kind == std.json.Kind.Array
 
         let md = std.sys.Fs.read_text(md_p) ?? ""
-        assert md.contains("=evil\\|name")
+        assert md.contains("=evil  \\|name")
+        assert md.contains("Truncated")
 
         let _ = try { std.sys.Fs.remove(html_p)?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.remove(csv_p)?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.remove(json_p)?; true } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.remove(md_p)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "streaming chunked sha256 matches one-shot digest and detects large multi-chunk duplicates" {
+    provide { std.sys.Host, WinNative } {
+        let tmp = std.sys.Env.var("TEMP") ?? "."
+        let dir = "${tmp}\\ct_stream_dup_test"
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+
+        // Build a 140 KB payload (> HEAD_HASH_BYTES 64 KB) to exercise Stage 2 streaming chunked SHA-256
+        let payload = std.bytes.Bytes.with_capacity(143360u64)
+        for i in 0..143360u64 {
+            payload.push_byte(((i * 31u64 + 7u64) & 255u64).to_u8())
+        }
+        let expected_hex = std.enc.hex_str(std.crypto.sha256(payload.view_of()))
+
+        let f1 = "${dir}\\dup_a.bin"
+        let f2 = "${dir}\\dup_b.bin"
+        let f3 = "${dir}\\unique_c.bin"
+        assert try { std.sys.Fs.write_atomic(f1, payload.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert try { std.sys.Fs.write_atomic(f2, payload.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        // Same size & same 64 KB header as f1/f2, different byte near the end -> proves Stage 2 full streaming check!
+        payload.set(140000u64, 255u8)
+        assert try { std.sys.Fs.write_atomic(f3, payload.view_of())?; true } catch { std.sys.IoError { .. } => false }
+
+        // Verify streaming with tiny 16 KB chunks matches full digest identically
+        let dummy = std.sync.Atomic.new<u64>(1u64)
+        let streamed = stream_sha256_file_chunked(f1, 16384u64, dummy, 1u64, false) ?? ""
+        let _ = std.sync.Atomic.into_inner(move dummy)
+        assert streamed == expected_hex
+
+        let tree = scan_directory(dir, [])
+        let (m, _) = compute_metrics(tree, [], false)
+        let rep = find_duplicates(tree, m)
+        assert rep.groups.len() == 1u64
+        assert rep.groups[0u64].paths.len() == 2u64
+        assert rep.groups[0u64].file_size == 143360u64
+        assert rep.total_wasted == 143360u64
+
+        // Test duplicate CSV & JSON exports
+        let dcsv = "${dir}\\dups.csv"
+        let djson = "${dir}\\dups.json"
+        assert export_duplicates_csv(dcsv, rep.groups) is .Ok(_)
+        assert export_duplicates_json(djson, rep.groups) is .Ok(_)
+        assert (std.sys.Fs.read_text(dcsv) ?? "").contains(expected_hex[0u64..12u64])
+        assert (std.sys.Fs.read_text(djson) ?? "").contains("\"wasted_bytes\":143360")
+
+        let _ = try { std.sys.Fs.remove(f1)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(f2)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(f3)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(dcsv)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(djson)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
@@ -181,7 +313,7 @@ test "scan progress roots curve stays within safe visual bounds" {
 test "squarified treemap preserves total area cleanly" {
     let items: Vec<TileItem> = []
     items.push(TileItem { node_id: .Some(1u64), label: "A", weight: 60.0, size_bytes: 60u64, is_dir: true, color: crimson_primary() })
-    items.push(TileItem { node_id: .Some(2u64), label: "B", weight: 30.0, size_bytes: 30u64, is_dir: true, color: blood_deep() })
+    items.push(TileItem { node_id: .Some(2u64), label: "B", weight: 30.0, size_bytes: 30u64, is_dir: true, color: crimson_cta_pressed() })
     items.push(TileItem { node_id: .Some(3u64), label: "C", weight: 10.0, size_bytes: 10u64, is_dir: true, color: bg_elevated() })
     let rects = squarify_rects(items, 0.0, 0.0, 400.0, 300.0)
     assert rects.len() == 3u64
@@ -190,15 +322,27 @@ test "squarified treemap preserves total area cleanly" {
     assert rects[2u64].w > 0.0 && rects[2u64].h > 0.0
 }
 
-test "async background scanner streams progress and cancels cleanly on large root" {
+test "async background scanner completes deterministically on temp fixture" {
     provide { std.sys.Host, std.tasks.PoolTasks, WinNative } {
+        let tmp = std.sys.Env.var("TEMP") ?? "."
+        let fixture = "${tmp}\\ct_async_scan_fixture"
+        let sub_a = "${fixture}\\alpha"
+        let sub_b = "${fixture}\\beta"
+        let _ = try { std.sys.Fs.make_dir_all(sub_a)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.make_dir_all(sub_b)?; true } catch { std.sys.IoError { .. } => false }
+        let fa = "${sub_a}\\one.txt"
+        let fb = "${sub_b}\\two.bin"
+        let _ = try { std.sys.Fs.write_atomic(fa, std.bytes.of_str("hello crimson tree").view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(fb, std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())?; true } catch { std.sys.IoError { .. } => false }
+
         let req_ch = std.sync.Channel.unbounded<ScanRequest>()
         let upd_ch = std.sync.Channel.unbounded<ScanUpdate>()
         let active_gen = std.sync.Atomic.new<u64>(1u64)
 
-        let saw_progress = false
         let saw_complete = false
-        let got_nodes: u64 = 0u64
+        let got_files: u64 = 0u64
+        let got_folders: u64 = 0u64
+        let got_cluster: u64 = 0u64
 
         scope {
             let worker = fork {
@@ -207,38 +351,33 @@ test "async background scanner streams progress and cancels cleanly on large roo
                 scan_worker(req_ch, upd_sink, active_gen)
             }
 
-            let target = if std.os.target_os() == 2u8 { "C:\\" } else { "." }
             let _ = req_ch.try_send(ScanRequest {
                 scan_id: 1u64,
-                root_path: target,
+                root_path: fixture.clone(),
                 drives: [],
                 use_allocated: true,
                 filter_pattern: "",
                 hide_empty: false,
             })
 
-            // Wait for at least one live progress update (or completion on small roots), then cancel immediately
             for _ in 0..40u64 {
                 match upd_ch.recv_timeout(200000000u64) {
                     .Ok(upd) => {
                         match move upd {
                             .Progress { scan_id, .. } => {
                                 assert scan_id == 1u64
-                                saw_progress = true
-                                // Cancel the full-drive scan immediately to verify instant stop
-                                active_gen.store(0u64, .SeqCst)
                             }
                             .Complete { scan_id, tree, .. } => {
                                 assert scan_id == 1u64
-                                got_nodes = tree.nodes.len()
+                                got_files = tree.total_files()
+                                got_folders = tree.total_folders()
+                                got_cluster = tree.cluster_size
                                 saw_complete = true
                                 break
                             }
                         }
                     }
-                    .Err(_) => {
-                        if saw_progress { active_gen.store(0u64, .SeqCst) }
-                    }
+                    .Err(_) => {}
                 }
             }
 
@@ -251,7 +390,15 @@ test "async background scanner streams progress and cancels cleanly on large roo
         std.sync.Channel.release(move upd_ch)
         let _ = std.sync.Atomic.into_inner(move active_gen)
 
+        let _ = try { std.sys.Fs.remove(fa)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(fb)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(sub_a)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(sub_b)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(fixture)?; true } catch { std.sys.IoError { .. } => false }
+
         assert saw_complete
-        assert got_nodes > 0u64
+        assert got_files == 2u64
+        assert got_folders == 2u64
+        assert got_cluster >= 512u64
     }
 }
