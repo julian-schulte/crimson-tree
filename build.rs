@@ -54,7 +54,22 @@ fn main() {
 
     let blood = find_blood_bin();
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let staged_exe = out_dir.join("crimson-tree-blood.exe");
+    // Clean up older unlocked staged binaries in OUT_DIR
+    if let Ok(entries) = std::fs::read_dir(&out_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("crimson-tree-blood") && name.ends_with(".exe") {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let staged_exe = out_dir.join(format!("crimson-tree-blood-{stamp}.exe"));
     let status = Command::new(&blood)
         .current_dir(&manifest_dir)
         .args(["build", "crimson_tree.main", "-o"])

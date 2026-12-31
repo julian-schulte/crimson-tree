@@ -2,7 +2,7 @@
   "app": {
     "name": "CrimsonTree",
     "tagline": "Disk Space Analyzer",
-    "version": "v1.1.0"
+    "version": "v2.0.0"
   },
   "nav": {
     "back": "Back",
@@ -177,7 +177,7 @@
     "viewErrors": "View Errors",
     "dontAskSession": "Don't prompt again this session",
     "preScanTitle": "Scan as Administrator?",
-    "preScanBody": "CrimsonTree is running without Administrator privileges. Protected system folders in {{path}} may be skipped. Restart as Administrator now?",
+    "preScanBody": "Protected folders in {{path}} may be skipped without Admin rights. Restart as Admin?",
     "alwaysAdmin": "Always run as Administrator",
     "alwaysAdminHint": "Automatically launch CrimsonTree with Administrator privileges on startup.",
     "scanWithoutAdmin": "Scan Without Admin"
@@ -203,7 +203,7 @@
     "create": "Create Folder",
     "errorsTitle": "Scan Warnings & Errors",
     "noErrors": "No access errors recorded.",
-    "aboutBody": "Fast local disk space analyzer in Rust. Multi-threaded scanning, squarified storage map, and zero telemetry.",
+    "aboutBody": "Fast local disk space analyzer in Blood. Multi-threaded scanning, squarified storage map, and zero telemetry.",
     "adminNote": "Restart as Administrator to read protected system folders."
   },
   "export": {

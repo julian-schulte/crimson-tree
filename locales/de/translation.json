@@ -2,7 +2,7 @@
   "app": {
     "name": "CrimsonTree",
     "tagline": "Speicherplatz-Analyzer",
-    "version": "v1.1.0"
+    "version": "v2.0.0"
   },
   "nav": {
     "back": "Zurück",
@@ -177,7 +177,7 @@
     "viewErrors": "Fehler anzeigen",
     "dontAskSession": "In dieser Sitzung nicht erneut fragen",
     "preScanTitle": "Als Administrator scannen?",
-    "preScanBody": "CrimsonTree läuft derzeit ohne Administratorrechte. Geschützte Systemordner in {{path}} könnten übersprungen werden. Jetzt als Administrator neu starten?",
+    "preScanBody": "Ohne Adminrechte werden geschützte Ordner in {{path}} übersprungen. Als Admin starten?",
     "alwaysAdmin": "Immer als Admin starten",
     "alwaysAdminHint": "CrimsonTree beim Start automatisch mit Administratorrechten öffnen.",
     "scanWithoutAdmin": "Ohne Admin scannen"
@@ -203,7 +203,7 @@
     "create": "Ordner anlegen",
     "errorsTitle": "Scan-Warnungen & Fehler",
     "noErrors": "Keine Zugriffsfehler aufgezeichnet.",
-    "aboutBody": "Schneller, lokaler Speicherplatz-Analyzer in Rust. Multi-Thread-Scan, Speicherkarte und komplett ohne Telemetrie.",
+    "aboutBody": "Schneller, lokaler Speicherplatz-Analyzer in Blood. Multi-Thread-Scan, Speicherkarte und komplett ohne Telemetrie.",
     "adminNote": "Als Admin neu starten, damit auch geschützte Systemordner erfasst werden."
   },
   "export": {

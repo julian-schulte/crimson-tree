@@ -9,7 +9,7 @@ priv fn smoothstep01(t: f32) -> f32 {
     c * c * (3.0 - 2.0 * c)
 }
 
-/// Computes normalized real-time root growth [0.08..=0.96] from live scan telemetry & elapsed time.
+/// Computes normalized real-time root growth [0.12..=0.96] from live scan telemetry & elapsed time.
 pub fn compute_scan_progress(
     allocated: u64,
     files: u64,
@@ -26,33 +26,42 @@ pub fn compute_scan_progress(
         0.0
     }
     let items = (files + folders * 4u64).to_f32()
-    let item_p: f32 = items / (items + 18000.0)
+    let item_p: f32 = items / (items + 16000.0)
     let time_s = (elapsed_ms.to_f32() + (anim_tick % 120u64).to_f32() * 14.0) / 1000.0
-    let early_p = clamp01_f32(0.08 + (time_s / (time_s + 10.0)) * 0.42)
+    let early_p = clamp01_f32(0.12 + (time_s / (time_s + 9.0)) * 0.44)
 
     let best = if byte_p > item_p { byte_p } else { item_p }
     let combined = if best > early_p { best } else { early_p }
     let capped = if combined > 0.96 { 0.96 } else { combined }
-    if capped < 0.08 { 0.08 } else { capped }
+    if capped < 0.12 { 0.12 } else { capped }
 }
 
-/// Recursive botanical hairline tree-root filament echoing CrimsonTree's carved-tree emblem.
-/// Draws subtle, low-contrast arterial hairlines (no thick neon lines) emerging cleanly from the bottom.
-priv fn draw_fractal_branch(
+/// Computes vertical fade multiplier: vivid near the bottom (y == h), smoothly dissolving to black upward.
+priv fn top_black_fade(y: f32, h: f32) -> f32 {
+    if h <= 1.0 { return 0.0 }
+    // 0.0 at top 18% of canvas -> 1.0 at bottom 92% of canvas (smooth quadratic dissolve to black)
+    let ny = clamp01_f32((y / h - 0.16) / 0.78)
+    ny * ny
+}
+
+/// High-detail generative filigree crimson root branching upward, tapering to micro-capillaries
+/// and fading organically into pure ink-black toward the top.
+priv fn draw_filigree_branch(
     mut c: ui.canvas.Ctx,
     x0: f32,
     y0: f32,
+    h: f32,
     len: f32,
     angle_rad: f32,
     depth: u32,
     max_depth: u32,
     progress: f32,
+    anim_phase: f32,
     seed: i32,
 ) {
-    if depth > max_depth || len < 10.0 { return }
+    if depth > max_depth || len < 7.0 || c.len() >= 246u64 { return }
 
-    // Depth-staged reveal so roots grow organically upward from bottom trunks -> fine tips
-    let start_p = (depth.to_f32()) / ((max_depth + 1u32).to_f32()) * 0.78
+    let start_p = (depth.to_f32()) / ((max_depth + 1u32).to_f32()) * 0.74
     let span = 1.0 - start_p
     let local_p = if span > 0.05 { (progress - start_p) / span } else { 1.0 }
     let g = smoothstep01(local_p)
@@ -63,36 +72,61 @@ priv fn draw_fractal_branch(
     let x1 = x0 + dx
     let y1 = y0 + dy
 
-    // Subtle organic bend perpendicular to branch direction
-    let bend_sign: f32 = if (seed % 2) == 0 { 1.0 } else { -1.0 }
-    let bend = len * 0.14 * bend_sign
-    let cx = (x0 + x1) * 0.5 - (dy / len) * bend
-    let cy = (y0 + y1) * 0.5 + (dx / len) * bend
+    // Natural sinusoidal micro-curvature perpendicular to growth direction
+    let sign: f32 = if (seed & 1) == 0 { 1.0 } else { -1.0 }
+    let curv = len * (0.12 + (((seed * 13) & 7).to_f32()) * 0.015) * sign
+    let cx = (x0 + x1) * 0.5 - (dy / len) * curv
+    let cy = (y0 + y1) * 0.5 + (dx / len) * curv
 
-    let width: f32 = match depth {
-        0u32 => 1.8
-        1u32 => 1.35
-        2u32 => 1.0
-        3u32 => 0.78
-        _ => 0.62
-    }
-    let alpha: f32 = match depth {
-        0u32 => 0.36
-        1u32 => 0.30
-        2u32 => 0.24
-        3u32 => 0.19
-        _ => 0.14
-    }
-    let r: u8 = if depth <= 1u32 { 176u8 } else { 220u8 }
-    let gr: u8 = if depth <= 1u32 { 22u8 } else { 36u8 }
-    let b: u8 = if depth <= 1u32 { 44u8 } else { 62u8 }
+    // Smooth vertical fade toward black at the top
+    let mid_y = (y0 + y1) * 0.5
+    let v_fade = top_black_fade(mid_y, h)
+    if v_fade <= 0.015 { return }
 
+    // Ultra-delicate tapering widths from fine stem down to sub-pixel hairline capillaries
+    let base_w: f32 = match depth {
+        0u32 => 1.75
+        1u32 => 1.25
+        2u32 => 0.90
+        3u32 => 0.68
+        _ => 0.52
+    }
+    let base_a: f32 = match depth {
+        0u32 => 0.52
+        1u32 => 0.44
+        2u32 => 0.36
+        3u32 => 0.27
+        _ => 0.19
+    }
+    let alpha = base_a * v_fade
+
+    // Deep arterial ruby at base -> brighter crimson in delicate outer capillaries
+    let r: u8 = match depth {
+        0u32 => 168u8
+        1u32 => 196u8
+        2u32 => 220u8
+        _ => 238u8
+    }
+    let gr: u8 = match depth {
+        0u32 => 18u8
+        1u32 => 24u8
+        2u32 => 34u8
+        _ => 52u8
+    }
+    let b: u8 = match depth {
+        0u32 => 38u8
+        1u32 => 48u8
+        2u32 => 62u8
+        _ => 80u8
+    }
+
+    // Main delicate filigree filament
     c.quad_bezier(
         ui.canvas.Pt.new(x0, y0),
         ui.canvas.Pt.new(cx, cy),
         ui.canvas.Pt.new(x1, y1),
         ui.canvas.StrokeStyle {
-            width: width,
+            width: base_w,
             ink: ui.Color.srgb(r, gr, b, alpha),
             s0: 0.0,
             s1: g,
@@ -100,48 +134,101 @@ priv fn draw_fractal_branch(
         },
     )
 
-    // Subtle leading-edge ember glow at the active growing tip only while actively extending
-    if g > 0.12 && g < 0.96 && depth <= 2u32 {
-        let tip_s0 = if g > 0.14 { g - 0.14 } else { 0.0 }
+    // Subtle soft ambient glow ONLY on deepest primary root stems near the bottom edge
+    if depth == 0u32 && v_fade > 0.30 && c.len() < 246u64 {
         c.quad_bezier(
             ui.canvas.Pt.new(x0, y0),
             ui.canvas.Pt.new(cx, cy),
             ui.canvas.Pt.new(x1, y1),
             ui.canvas.StrokeStyle {
-                width: width * 1.15,
-                ink: ui.Color.srgb(244u8, 71u8, 95u8, 0.45),
-                s0: tip_s0,
+                width: 4.8,
+                ink: ui.Color.srgb(156u8, 14u8, 34u8, 0.10 * v_fade),
+                s0: 0.0,
                 s1: g,
                 caps: 1u32,
             },
         )
     }
 
-    if g < 0.82 || depth >= max_depth { return }
+    // Subtle living capillary pulse on primary & secondary veins (faded cleanly with top_black_fade)
+    if depth <= 1u32 && g > 0.30 && v_fade > 0.18 && c.len() < 246u64 {
+        let local_phase = (anim_phase + ((seed & 7).to_f32()) * 0.13)
+        let frac = local_phase - (local_phase.to_i32().to_f32())
+        let head = frac * g
+        let tail = if head > 0.22 { head - 0.22 } else { 0.0 }
+        if head > tail + 0.03 {
+            c.pulse(
+                ui.canvas.Pt.new(x0, y0),
+                ui.canvas.Pt.new(cx, cy),
+                ui.canvas.Pt.new(x1, y1),
+                tail, head, 14.0,
+                ui.canvas.StrokeStyle {
+                    width: base_w * 0.95,
+                    ink: ui.Color.srgb(248u8, 92u8, 114u8, 0.42 * v_fade),
+                    caps: 1u32,
+                },
+            )
+        }
+    }
 
-    // Asymmetric natural botanical split (left & right child filaments)
-    let spread_l: f32 = 0.27 + (((seed * 7) % 5).to_f32()) * 0.032
-    let spread_r: f32 = 0.24 + (((seed * 11) % 5).to_f32()) * 0.030
-    let next_len_l = len * 0.72
-    let next_len_r = len * 0.68
+    // Lateral micro-tendril sprouting halfway along trunk/secondary stems for high-detail texture
+    if depth <= 2u32 && g > 0.55 && c.len() < 244u64 {
+        let mx = (x0 + 2.0 * cx + x1) * 0.25
+        let my = (y0 + 2.0 * cy + y1) * 0.25
+        let lat_dir: f32 = if ((seed >> 1) & 1) == 0 { 1.0 } else { -1.0 }
+        let lat_ang = angle_rad + lat_dir * (0.48 + (((seed * 5) & 3).to_f32()) * 0.07)
+        let lat_len = len * 0.46
+        let lx = mx + std.f32.cos(lat_ang) * lat_len
+        let ly = my + std.f32.sin(lat_ang) * lat_len
+        let lcx = (mx + lx) * 0.5 - std.f32.sin(lat_ang) * lat_len * 0.14 * lat_dir
+        let lcy = (my + ly) * 0.5 + std.f32.cos(lat_ang) * lat_len * 0.14 * lat_dir
+        let l_fade = top_black_fade((my + ly) * 0.5, h)
+        if l_fade > 0.02 {
+            c.quad_bezier(
+                ui.canvas.Pt.new(mx, my),
+                ui.canvas.Pt.new(lcx, lcy),
+                ui.canvas.Pt.new(lx, ly),
+                ui.canvas.StrokeStyle {
+                    width: 0.58,
+                    ink: ui.Color.srgb(220u8, 34u8, 60u8, 0.22 * l_fade),
+                    s0: 0.0,
+                    s1: smoothstep01((g - 0.50) * 2.0),
+                    caps: 1u32,
+                },
+            )
+        }
+    }
 
-    draw_fractal_branch(mut c, x1, y1, next_len_l, angle_rad - spread_l, depth + 1u32, max_depth, progress, seed * 3 + 1)
-    draw_fractal_branch(mut c, x1, y1, next_len_r, angle_rad + spread_r, depth + 1u32, max_depth, progress, seed * 5 + 2)
+    if g < 0.78 || depth >= max_depth { return }
+
+    // Natural asymmetric bifurcation into finer daughter capillaries
+    let sp_l: f32 = 0.22 + (((seed * 7) & 7).to_f32()) * 0.028
+    let sp_r: f32 = 0.20 + (((seed * 11) & 7).to_f32()) * 0.026
+    let len_l = len * (0.71 + (((seed * 3) & 3).to_f32()) * 0.02)
+    let len_r = len * (0.67 + (((seed * 5) & 3).to_f32()) * 0.02)
+
+    draw_filigree_branch(mut c, x1, y1, h, len_l, angle_rad - sp_l, depth + 1u32, max_depth, progress, anim_phase, seed * 3 + 1)
+    draw_filigree_branch(mut c, x1, y1, h, len_r, angle_rad + sp_r, depth + 1u32, max_depth, progress, anim_phase, seed * 5 + 2)
 }
 
-/// Paints restrained, editorial hairline fractal crimson roots rising from the bottom border.
+/// Paints a dense, modern, high-detail filigree network of crimson roots emerging from the bottom
+/// and dissolving seamlessly into pure black toward the top.
 pub fn paint_blood_roots(mut c: ui.canvas.Ctx, progress: f32, anim_ms: u64) {
     let w = c.bounds.w
     let h = c.bounds.h
     if w < 40.0 || h < 40.0 { return }
 
     let p = clamp01_f32(progress)
-    // Gentle organic breathing sway (+/- 0.015 rad) so the filigree feels alive without distraction
-    let sway = std.f32.sin((anim_ms.to_f32()) * 0.0011) * 0.018
+    let anim_phase = ((anim_ms % 3200u64).to_f32()) / 3200.0
+    let sway = std.f32.sin((anim_ms.to_f32()) * 0.0009) * 0.014
     let up = -1.5707963
 
-    // Three balanced, subtle botanical root clusters anchored along the bottom edge
-    draw_fractal_branch(mut c, w * 0.22, h + 2.0, h * 0.26, up - 0.10 + sway, 0u32, 4u32, p, 3)
-    draw_fractal_branch(mut c, w * 0.50, h + 2.0, h * 0.30, up + sway * 0.8, 0u32, 4u32, p, 7)
-    draw_fractal_branch(mut c, w * 0.79, h + 2.0, h * 0.25, up + 0.11 - sway, 0u32, 4u32, p, 11)
+    // 7 richly layered filigree root clusters spanning the full bottom horizon
+    draw_filigree_branch(mut c, w * 0.07, h + 4.0, h, h * 0.20, up + 0.14 + sway, 0u32, 3u32, p, anim_phase, 2)
+    draw_filigree_branch(mut c, w * 0.20, h + 4.0, h, h * 0.25, up - 0.06 - sway, 0u32, 4u32, p, anim_phase, 5)
+    draw_filigree_branch(mut c, w * 0.35, h + 4.0, h, h * 0.28, up + 0.05 + sway, 0u32, 4u32, p, anim_phase, 9)
+    draw_filigree_branch(mut c, w * 0.51, h + 4.0, h, h * 0.31, up - 0.03 - sway * 0.7, 0u32, 4u32, p, anim_phase, 14)
+    draw_filigree_branch(mut c, w * 0.67, h + 4.0, h, h * 0.27, up - 0.07 + sway, 0u32, 4u32, p, anim_phase, 19)
+    draw_filigree_branch(mut c, w * 0.82, h + 4.0, h, h * 0.24, up + 0.06 - sway, 0u32, 4u32, p, anim_phase, 23)
+    draw_filigree_branch(mut c, w * 0.94, h + 4.0, h, h * 0.19, up - 0.14 + sway, 0u32, 3u32, p, anim_phase, 29)
 }

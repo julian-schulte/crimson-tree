@@ -55,6 +55,19 @@ pub fn font_ui_label(size: f32) -> ui.Font {
     ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, explicit_face: true }
 }
 
+pub fn font_btn(size: f32, active: bool) -> ui.Font {
+    ui.Font {
+        size_pt: size,
+        face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR },
+        align: .Center,
+        explicit_face: true,
+    }
+}
+
+pub fn font_btn_bold(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_BOLD, align: .Center, explicit_face: true }
+}
+
 pub fn font_mono(size: f32) -> ui.Font {
     ui.Font { size_pt: size, face: ui.FACE_TABULAR_MONO, explicit_face: true, tabular_digits: true }
 }

@@ -1228,13 +1228,13 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
                 border_w: 1.0,
                 border: .Some(if map_on { border_accent() } else { border_subtle() }),
                 radius: 4.0,
-                pad: ui.Insets.xy(12.0, 5.0),
+                pad: ui.Insets.xy(10.0, 5.0),
             })
             let map_txt = v.style(ui.Style {
                 color: .Some(if map_on { text_primary() } else { text_secondary() }),
-                font: if map_on { font_semibold(12.5) } else { font_regular(12.5) },
+                font: font_btn(12.0, map_on),
             })
-            v.row("map_btn", ui.Box { w: .Fixed { pt: 66.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: map_st }) { mut v =>
+            v.row("map_btn", ui.Box { w: .Fixed { pt: 68.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: map_st }) { mut v =>
                 v.on_click(.ToggleTreemap)
                 v.text("mt", s.i18n.t("treemap.show"), map_txt)
             }
@@ -1308,21 +1308,23 @@ priv fn draw_filter_drawer(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_chip(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let pad_x: f32 = if label.len() <= 3u64 { 12.0 } else { 9.0 }
     let st = v.style(ui.Style {
         bg: if active { .Some(bg_selected()) } else { .Some(bg_elevated()) },
         hover_bg: .Some(bg_hover()),
         border_w: 1.0,
         border: .Some(if active { border_accent() } else { border_subtle() }),
         radius: 4.0,
-        pad: ui.Insets.xy(11.0, 4.0),
+        pad: ui.Insets.xy(pad_x, 4.0),
     })
     let txt = v.style(ui.Style {
         color: .Some(if active { text_primary() } else { text_secondary() }),
-        font: if active { font_semibold(11.5) } else { font_regular(11.5) },
+        font: font_btn(11.5, active),
     })
+    let disp = if label.len() == 2u64 { " ${label} " } else { label.clone() }
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        v.text("t", label, txt)
+        v.text("t", disp, txt)
     }
 }
 
@@ -1431,7 +1433,14 @@ priv fn draw_explorer_tab(s: AppState, mut v: ui.View<Msg>) {
 
 priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
     let rows = build_visible_rows(s)
-    let cols = if s.advanced_mode { advanced_columns() } else { simple_columns() }
+    let right_map_open = s.treemap_opts.visible && (s.treemap_opts.dock is .Right)
+    let cols = if !s.advanced_mode {
+        simple_columns()
+    } else if right_map_open {
+        advanced_columns_compact()
+    } else {
+        advanced_columns()
+    }
     let row_h: f32 = if s.spacious { 34.0 } else { 30.0 }
     let total_scan: u64 = if s.tree.root_id is .Some(r) && r < s.metrics.len() {
         if s.display_mode is .Allocated { s.metrics[r].allocated } else { s.metrics[r].size }
@@ -1480,7 +1489,7 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
             })
             v.row("th_name", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
                 v.on_click(.ToggleSort { col: .Name })
-                v.text("tn", "${s.i18n.t("columns.name")}${name_arr}", nh_st)
+                v.text_box("tn", "${s.i18n.t("columns.name")}${name_arr}", .Fill, .Hug, nh_st)
             }
             for ci in 0..cols.len() {
                 let col = cols[ci]
@@ -1567,7 +1576,8 @@ priv fn draw_tree_table(s: AppState, mut v: ui.View<Msg>) {
                         let icon_st = v.style(ui.Style { bg: .Some(icon_col), radius: 2.0 })
                         let name_st = if row.is_file_group { muted_txt } else if is_large { bold_txt } else { norm_txt }
 
-                        v.row("nm", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        let nm_clip = v.style(ui.Style { clip_children: true })
+                        v.row("nm", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, style: nm_clip }) { mut v =>
                             if indent > 0.0 {
                                 v.rect("ind", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: 1.0 } })
                             }
@@ -1657,23 +1667,44 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
     let anim_ms = if s.scan_anim_ms > s.scan_prog_elapsed_ms { s.scan_anim_ms } else { s.scan_prog_elapsed_ms }
 
     v.stack("scan_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        // Layer 1: Live GPU-rendered Organic Crimson Blood Roots growing upward from the bottom edge
+        // Layer 1: High-detail filigree crimson roots growing upward from the bottom edge
         v.col("roots_bg", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.canvas_static("blood_roots", ui.Size { w: 740.0, h: 680.0 }) { mut c =>
                 paint_blood_roots(mut c, prog, anim_ms)
             }
         }
 
-        // Layer 2: Crisp Semi-Translucent Scan HUD + Live Growing Folder List
+        // Layer 1b: Seamless hardware vertical fade-to-black veil toward the top
+        let fade_veil = v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: bg_panel(),
+                to: ui.Color.srgb(15u8, 15u8, 15u8, 0.0),
+                vertical: true,
+            }),
+        })
+        let base_glow = v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: ui.Color.srgb(120u8, 12u8, 28u8, 0.0),
+                to: ui.Color.srgb(120u8, 12u8, 28u8, 0.14),
+                vertical: true,
+            }),
+        })
+        v.col("roots_fade", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.rect("fade_top", ui.Box { w: .Fill, h: .Fixed { pt: 380.0 }, style: fade_veil })
+            v.space()
+            v.rect("glow_bot", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, style: base_glow })
+        }
+
+        // Layer 2: Crisp Semi-Translucent Scan HUD + Anchored Folder Preview Table
         v.col("scan_fg", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let hdr_pad = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 15u8, 16u8, 0.88)), pad: ui.Insets.xy(16.0, 14.0) })
+            let hdr_pad = v.style(ui.Style { bg: .Some(ui.Color.srgb(15u8, 15u8, 15u8, 0.92)), pad: ui.Insets.xy(16.0, 14.0) })
             let title_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(15.5) })
-            let pct_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_mono(13.0) })
+            let pct_st = v.style(ui.Style { color: .Some(scarlet_bright()), font: font_mono(12.5) })
             let stat_st = v.style(ui.Style { color: .Some(text_body()), font: font_mono(11.5) })
             let path_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(11.5) })
             let stop_st = v.style(ui.Style { bg: .Some(crimson_primary()), hover_bg: .Some(scarlet_bright()), radius: 4.0, pad: ui.Insets.xy(14.0, 6.0) })
-            let stop_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_bold(12.0) })
-            let bar_bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(28u8, 22u8, 24u8, 0.92)), radius: 2.0, clip_children: true })
+            let stop_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_btn_bold(12.0) })
+            let bar_bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(30u8, 24u8, 26u8, 0.92)), radius: 2.0, clip_children: true })
             let bar_fill = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 2.0 })
             let pct_disp = format_percent((prog * 100.0).to_f64())
             let bar_w = 640.0 * prog
@@ -1689,16 +1720,27 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
                         v.text("sbt", s.i18n.t("nav.stop"), stop_txt)
                     }
                 }
-                v.row("prog_bar", ui.Box { w: .Fixed { pt: 640.0 }, h: .Fixed { pt: 4.0 }, style: bar_bg }) { mut v =>
-                    v.rect("prog_fill", ui.Box { w: .Fixed { pt: clamped_bw }, h: .Fixed { pt: 4.0 }, style: bar_fill })
+                v.row("prog_bar", ui.Box { w: .Fixed { pt: 640.0 }, h: .Fixed { pt: 2.5 }, style: bar_bg }) { mut v =>
+                    v.rect("prog_fill", ui.Box { w: .Fixed { pt: clamped_bw }, h: .Fixed { pt: 2.5 }, style: bar_fill })
                 }
                 let summary = "${format_size(s.scan_prog_allocated, s.size_unit, s.decimals)}  ·  ${s.i18n.tf2("status.filesFolders", "files", format_count(s.scan_prog_files), "folders", format_count(s.scan_prog_folders))}  ·  ${s.i18n.tf1("status.elapsed", "ms", format_count(s.scan_prog_elapsed_ms))}"
                 v.text("ss", summary, stat_st)
-                v.text("sp", truncate_ellipsis(s.scan_prog_path, 92u64), path_st)
+                v.text("sp", truncate_ellipsis(s.scan_prog_path, 86u64), path_st)
             }
             v.rect("sh_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
 
-            // Live top-level folder preview floating transparently over the growing crimson roots
+            // Anchored column header for live preview list
+            let ph_bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(18u8, 17u8, 17u8, 0.85)), pad: ui.Insets.xy(14.0, 0.0) })
+            let ph_txt = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
+            v.row("prev_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0, style: ph_bg }) { mut v =>
+                v.text_box("ph1", s.i18n.t("columns.name"), .Fill, .Hug, ph_txt)
+                v.row("ph2", ui.Box { w: .Fixed { pt: 92.0 }, h: .Hug, justify: .End }) { mut v => v.text("ph2t", s.i18n.t("columns.allocated"), ph_txt) }
+                v.row("ph3", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug, justify: .End }) { mut v => v.text("ph3t", s.i18n.t("columns.percent"), ph_txt) }
+                v.row("ph4", ui.Box { w: .Fixed { pt: 78.0 }, h: .Hug, justify: .End }) { mut v => v.text("ph4t", s.i18n.t("columns.files"), ph_txt) }
+            }
+            v.rect("ph_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
+
+            // Live top-level folder preview floating over the black-faded filigree roots
             let name_st = v.style(ui.Style { color: .Some(text_primary()), font: font_regular(13.0) })
             let val_pri = v.style(ui.Style { color: .Some(text_primary()), font: font_mono_right(11.5) })
             let val_sec = v.style(ui.Style { color: .Some(text_secondary()), font: font_mono_right(11.5) })
@@ -1710,7 +1752,7 @@ priv fn draw_scanning_live_panel(s: AppState, mut v: ui.View<Msg>) {
                 let cap = if s.scan_preview.len() < 80u64 { s.scan_preview.len() } else { 80u64 }
                 for i in 0..cap {
                     let pf = s.scan_preview[i]
-                    let row_bg = if i % 2u64 == 1u64 { ui.Color.srgb(16u8, 15u8, 16u8, 0.52) } else { ui.Color.srgb(12u8, 11u8, 12u8, 0.42) }
+                    let row_bg = if i % 2u64 == 1u64 { ui.Color.srgb(15u8, 15u8, 15u8, 0.62) } else { ui.Color.srgb(11u8, 11u8, 11u8, 0.48) }
                     let row_st = v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(14.0, 0.0) })
                     let pct = (pf.allocated.to_f64() / denom.to_f64()) * 100.0
                     let ratio = (pct / 100.0).to_f32()
@@ -1769,26 +1811,36 @@ priv fn draw_treemap_panel(s: AppState, mut v: ui.View<Msg>, panel_w: f32, canva
             }
         }
 
-        // Advanced Treemap Controls (ONLY in Advanced Mode)
+        // Advanced Treemap Controls (2 crisp rows so labels never clip or disappear)
         if s.advanced_mode {
-            v.row("tm_adv", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                draw_chip(mut v, "d1", "1", s.treemap_opts.detail_level == 1u32, .SetTreemapDetail { level: 1u32 })
-                draw_chip(mut v, "d2", "2", s.treemap_opts.detail_level == 2u32, .SetTreemapDetail { level: 2u32 })
-                draw_chip(mut v, "d3", "3", s.treemap_opts.detail_level == 3u32, .SetTreemapDetail { level: 3u32 })
-                draw_chip(mut v, "d4", "4", s.treemap_opts.detail_level == 4u32, .SetTreemapDetail { level: 4u32 })
-                draw_chip(mut v, "d5", "5", s.treemap_opts.detail_level == 5u32, .SetTreemapDetail { level: 5u32 })
-                draw_chip(mut v, "tf", s.i18n.t("treemap.singleFiles"), s.treemap_opts.show_single_files, .ToggleTreemapFiles)
-                draw_chip(mut v, "tl", s.i18n.t("treemap.labels"), s.treemap_opts.show_labels, .ToggleTreemapLabels)
-                if s.tree.drive_free > 0u64 {
-                    draw_chip(mut v, "tfs", s.i18n.t("treemap.freeSpace"), s.treemap_opts.show_free_space, .ToggleTreemapFreeSpace)
+            let lod_lbl = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
+            v.col("tm_adv_wrap", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.row("tm_adv1", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.text("lod_l", s.i18n.t("treemap.lod"), lod_lbl)
+                    draw_chip(mut v, "d1", "1", s.treemap_opts.detail_level == 1u32, .SetTreemapDetail { level: 1u32 })
+                    draw_chip(mut v, "d2", "2", s.treemap_opts.detail_level == 2u32, .SetTreemapDetail { level: 2u32 })
+                    draw_chip(mut v, "d3", "3", s.treemap_opts.detail_level == 3u32, .SetTreemapDetail { level: 3u32 })
+                    draw_chip(mut v, "d4", "4", s.treemap_opts.detail_level == 4u32, .SetTreemapDetail { level: 4u32 })
+                    draw_chip(mut v, "d5", "5", s.treemap_opts.detail_level == 5u32, .SetTreemapDetail { level: 5u32 })
+                }
+                v.row("tm_adv2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_chip(mut v, "tf", s.i18n.t("treemap.singleFiles"), s.treemap_opts.show_single_files, .ToggleTreemapFiles)
+                    draw_chip(mut v, "tl", s.i18n.t("treemap.labels"), s.treemap_opts.show_labels, .ToggleTreemapLabels)
+                    if s.tree.drive_free > 0u64 {
+                        draw_chip(mut v, "tfs", s.i18n.t("treemap.freeSpace"), s.treemap_opts.show_free_space, .ToggleTreemapFreeSpace)
+                    }
                 }
             }
         }
 
-        // GPU Painted Squarified Treemap Canvas
+        // GPU Painted Squarified Treemap Canvas (exact height accounting for active toolbars)
         let map_w = panel_w - 2.0
+        let extra_bars: f32 = (if s.advanced_mode { 108.0 } else { 0.0 })
+            + (if s.advanced_mode && s.filter_drawer_open { 46.0 } else { 0.0 })
+            + (if s.context_node is .Some(_) { 52.0 } else { 0.0 })
+        let right_h = 676.0 - extra_bars
         let map_h = if s.treemap_opts.dock is .Right {
-            if s.advanced_mode { 646.0 } else { 676.0 }
+            if right_h < 220.0 { 220.0 } else { right_h }
         } else {
             canvas_h
         }
@@ -1893,46 +1945,60 @@ priv fn draw_top_files_tab(s: AppState, mut v: ui.View<Msg>) {
     let sz_norm = v.style(ui.Style { color: .Some(text_primary()), font: font_mono_right(12.0) })
     let track_st = v.style(ui.Style { bg: .Some(bar_track()), radius: 2.0, clip_children: true })
 
-    v.scroll("tf_scroll", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
-        for rank in 0..s.analytics.top_files.len() {
-            let entry = s.analytics.top_files[rank]
-            let shown = if use_alloc { entry.allocated } else { entry.size }
-            let ratio = (shown.to_f64() / denom.to_f64()).to_f32()
-            let row_st = v.style(ui.Style {
-                bg: .Some(if rank % 2u64 == 1u64 { bg_row_alt() } else { bg_panel() }),
-                hover_bg: .Some(bg_hover()),
-                pad: ui.Insets.xy(12.0, 0.0),
-            })
-            let rnum = rank + 1u64
-            let rlabel = if rnum < 10u64 { "#0${rnum}" } else { "#${rnum}" }
-            let fill_w = (108.0 * ratio)
-            let fw = if fill_w < 3.0 { 3.0 } else if fill_w > 108.0 { 108.0 } else { fill_w }
-            let fill_st = v.style(ui.Style { bg: .Some(if rank < 3u64 { scarlet_bright() } else { crimson_primary() }), radius: 2.0 })
-            let pdir = parent_dir_path(entry.path) ?? ""
+    let hdr_bg = v.style(ui.Style { bg: .Some(bg_elevated()), pad: ui.Insets.xy(12.0, 0.0) })
+    let th_txt = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
+    let nm_clip = v.style(ui.Style { clip_children: true })
 
-            v.row_at("tfr", rank, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0, style: row_st }) { mut v =>
-                v.on_click(.OpenExplorerPath { path: entry.path.clone(), is_dir: false })
-                v.on_right_click(.OpenContextFor { id: entry.node_id })
-                v.row("rk", ui.Box { w: .Fixed { pt: 40.0 }, h: .Hug, align: .Center }) { mut v =>
-                    if rank < 3u64 {
-                        v.row("rs", ui.Box { w: .Hug, h: .Hug, style: stamp_box }) { mut v =>
-                            v.text("rt", rlabel, stamp_txt)
+    v.col("tf_card", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
+        v.row("tf_th", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 10.0, style: hdr_bg }) { mut v =>
+            v.row("th1", ui.Box { w: .Fixed { pt: 40.0 }, h: .Hug }) { mut v => v.text("t1", "#", th_txt) }
+            v.row("th2", ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug }) { mut v => v.text("t2", s.i18n.t("columns.name"), th_txt) }
+            v.row("th3", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t3", s.i18n.t("columns.containingPath"), th_txt) }
+            v.row("th4", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .End }) { mut v => v.text("t4", s.i18n.t("columns.allocated"), th_txt) }
+            v.row("th5", ui.Box { w: .Fixed { pt: 120.0 }, h: .Hug, justify: .End }) { mut v => v.text("t5", s.i18n.t("columns.percent"), th_txt) }
+        }
+        v.rect("tf_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
+        v.scroll("tf_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for rank in 0..s.analytics.top_files.len() {
+                let entry = s.analytics.top_files[rank]
+                let shown = if use_alloc { entry.allocated } else { entry.size }
+                let ratio = (shown.to_f64() / denom.to_f64()).to_f32()
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if rank % 2u64 == 1u64 { bg_row_alt() } else { bg_panel() }),
+                    hover_bg: .Some(bg_hover()),
+                    pad: ui.Insets.xy(12.0, 0.0),
+                })
+                let rnum = rank + 1u64
+                let rlabel = if rnum < 10u64 { "#0${rnum}" } else { "#${rnum}" }
+                let fill_w = (120.0 * ratio)
+                let fw = if fill_w < 3.0 { 3.0 } else if fill_w > 120.0 { 120.0 } else { fill_w }
+                let fill_st = v.style(ui.Style { bg: .Some(if rank < 3u64 { scarlet_bright() } else { crimson_primary() }), radius: 2.0 })
+                let pdir = parent_dir_path(entry.path) ?? ""
+
+                v.row_at("tfr", rank, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                    v.on_click(.OpenExplorerPath { path: entry.path.clone(), is_dir: false })
+                    v.on_right_click(.OpenContextFor { id: entry.node_id })
+                    v.row("rk", ui.Box { w: .Fixed { pt: 40.0 }, h: .Hug, align: .Center }) { mut v =>
+                        if rank < 3u64 {
+                            v.row("rs", ui.Box { w: .Hug, h: .Hug, style: stamp_box }) { mut v =>
+                                v.text("rt", rlabel, stamp_txt)
+                            }
+                        } else {
+                            v.text("rt", rlabel, rank_txt)
                         }
-                    } else {
-                        v.text("rt", rlabel, rank_txt)
                     }
-                }
-                v.row("nm", ui.Box { w: .Fixed { pt: 230.0 }, h: .Hug, align: .Center }) { mut v =>
-                    v.text("nt", truncate_ellipsis(entry.name, 28u64), name_st)
-                }
-                v.row("pt", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("ptt", truncate_ellipsis(pdir, 56u64), path_st)
-                }
-                v.row("sz", ui.Box { w: .Fixed { pt: 92.0 }, h: .Hug, justify: .End }) { mut v =>
-                    v.text("szt", format_size(shown, s.size_unit, s.decimals), if rank < 3u64 { sz_hi } else { sz_norm })
-                }
-                v.row("br", ui.Box { w: .Fixed { pt: 108.0 }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
-                    v.rect("bf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 6.0 }, style: fill_st })
+                    v.row("nm", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, align: .Center, style: nm_clip }) { mut v =>
+                        v.text("nt", truncate_ellipsis(entry.name, 26u64), name_st)
+                    }
+                    v.row("pt", ui.Box { w: .Fill, h: .Fill, align: .Center, style: nm_clip }) { mut v =>
+                        v.text("ptt", truncate_ellipsis(pdir, 64u64), path_st)
+                    }
+                    v.row("sz", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .End }) { mut v =>
+                        v.text("szt", format_size(shown, s.size_unit, s.decimals), if rank < 3u64 { sz_hi } else { sz_norm })
+                    }
+                    v.row("br", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                        v.rect("bf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 6.0 }, style: fill_st })
+                    }
                 }
             }
         }
@@ -1946,33 +2012,47 @@ priv fn draw_file_types_tab(s: AppState, mut v: ui.View<Msg>) {
     let max_sz = if s.analytics.file_types.get_view(0u64) is .Some(f) { f.total_size } else { 1u64 }
     let denom = if max_sz > 0u64 { max_sz } else { 1u64 }
     let panel_st = v.style(ui.Style { bg: .Some(bg_panel()), border_w: 1.0, border: .Some(border_subtle()), radius: 4.0, clip_children: true })
-    let ext_st = v.style(ui.Style { color: .Some(text_primary()), font: font_mono(12.5) })
-    let sz_st = v.style(ui.Style { color: .Some(text_primary()), font: font_mono_right(12.0) })
+    let hdr_bg = v.style(ui.Style { bg: .Some(bg_elevated()), pad: ui.Insets.xy(14.0, 0.0) })
+    let th_txt = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
+    let ext_st = v.style(ui.Style { color: .Some(text_primary()), font: font_mono(12.0) })
+    let sz_st = v.style(ui.Style { color: .Some(text_primary()), font: font_mono_right(11.5) })
     let pct_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_mono_right(11.5) })
     let cnt_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(11.5) })
     let track_st = v.style(ui.Style { bg: .Some(bar_track()), radius: 2.0, clip_children: true })
 
-    v.scroll("ft_scroll", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
-        let cap = if s.analytics.file_types.len() < 100u64 { s.analytics.file_types.len() } else { 100u64 }
-        for idx in 0..cap {
-            let st = s.analytics.file_types[idx]
-            let lbl = if st.extension.is_empty() { s.i18n.t("analytics.fileTypesOther") } else { st.extension.clone() }
-            let bare = if st.extension.starts_with(".") { st.extension[1u64..st.extension.len()].clone() } else { st.extension.clone() }
-            let col = category_color(bare, 0u32)
-            let dot_st = v.style(ui.Style { bg: .Some(col), radius: 4.5 })
-            let fill_st = v.style(ui.Style { bg: .Some(col), radius: 2.0 })
-            let row_st = v.style(ui.Style { bg: .Some(if idx % 2u64 == 1u64 { bg_row_alt() } else { bg_panel() }), pad: ui.Insets.xy(14.0, 0.0) })
-            let ratio = (st.total_size.to_f64() / denom.to_f64()).to_f32()
-            let fw = if 240.0 * ratio < 3.0 { 3.0 } else if 240.0 * ratio > 240.0 { 240.0 } else { 240.0 * ratio }
+    v.col("ft_card", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
+        v.row("ft_th", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 14.0, style: hdr_bg }) { mut v =>
+            v.rect("sp0", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 1.0 } })
+            v.row("th1", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug }) { mut v => v.text("t1", s.i18n.t("columns.fileType"), th_txt) }
+            v.row("th2", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .End }) { mut v => v.text("t2", s.i18n.t("columns.allocated"), th_txt) }
+            v.row("th3", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, justify: .End }) { mut v => v.text("t3", s.i18n.t("columns.percent"), th_txt) }
+            v.row("th4", ui.Box { w: .Fixed { pt: 112.0 }, h: .Hug, justify: .End }) { mut v => v.text("t4", s.i18n.t("columns.files"), th_txt) }
+            v.row("th5", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t5", "", th_txt) }
+        }
+        v.rect("ft_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(border_subtle()) }) })
+        v.scroll("ft_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let cap = if s.analytics.file_types.len() < 100u64 { s.analytics.file_types.len() } else { 100u64 }
+            for idx in 0..cap {
+                let st = s.analytics.file_types[idx]
+                let lbl = if st.extension.is_empty() { s.i18n.t("analytics.fileTypesOther") } else { st.extension.clone() }
+                let bare = if st.extension.starts_with(".") { st.extension[1u64..st.extension.len()].clone() } else { st.extension.clone() }
+                let col = category_color(bare, 0u32)
+                let dot_st = v.style(ui.Style { bg: .Some(col), radius: 4.5 })
+                let fill_st = v.style(ui.Style { bg: .Some(col), radius: 2.0 })
+                let row_st = v.style(ui.Style { bg: .Some(if idx % 2u64 == 1u64 { bg_row_alt() } else { bg_panel() }), pad: ui.Insets.xy(14.0, 0.0) })
+                let ratio = (st.total_size.to_f64() / denom.to_f64()).to_f32()
+                let bar_max: f32 = 520.0
+                let fw = if bar_max * ratio < 3.0 { 3.0 } else if bar_max * ratio > bar_max { bar_max } else { bar_max * ratio }
 
-            v.row_at("ftr", idx, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 12.0, style: row_st }) { mut v =>
-                v.rect("dt", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
-                v.row("ex", ui.Box { w: .Fixed { pt: 110.0 }, h: .Hug }) { mut v => v.text("et", truncate_ellipsis(lbl, 14u64), ext_st) }
-                v.row("sz", ui.Box { w: .Fixed { pt: 92.0 }, h: .Hug, justify: .End }) { mut v => v.text("st", format_size(st.total_size, s.size_unit, s.decimals), sz_st) }
-                v.row("pc", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug, justify: .End }) { mut v => v.text("pt", format_percent(st.share_pct), pct_st) }
-                v.row("cn", ui.Box { w: .Fixed { pt: 110.0 }, h: .Hug }) { mut v => v.text("ct", s.i18n.tf1("analytics.filesUnit", "count", format_count(st.file_count)), cnt_st) }
-                v.row("br", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
-                    v.rect("bf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 6.0 }, style: fill_st })
+                v.row_at("ftr", idx, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 14.0, style: row_st }) { mut v =>
+                    v.rect("dt", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+                    v.row("ex", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug }) { mut v => v.text("et", truncate_ellipsis(lbl, 16u64), ext_st) }
+                    v.row("sz", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .End }) { mut v => v.text("st", format_size(st.total_size, s.size_unit, s.decimals), sz_st) }
+                    v.row("pc", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, justify: .End }) { mut v => v.text("pt", format_percent(st.share_pct), pct_st) }
+                    v.row("cn", ui.Box { w: .Fixed { pt: 112.0 }, h: .Hug, justify: .End }) { mut v => v.text("ct", s.i18n.tf1("analytics.filesUnit", "count", format_count(st.file_count)), cnt_st) }
+                    v.row("br", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                        v.rect("bf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 6.0 }, style: fill_st })
+                    }
                 }
             }
         }
@@ -2048,7 +2128,8 @@ priv fn draw_age_tab(s: AppState, mut v: ui.View<Msg>) {
         for i in 0..s.analytics.age_buckets.len() {
             let b = s.analytics.age_buckets[i]
             let ratio = (b.total_size.to_f64() / max_sz.to_f64()).to_f32()
-            let fw = if 620.0 * ratio < 4.0 { 4.0 } else if 620.0 * ratio > 620.0 { 620.0 } else { 620.0 * ratio }
+            let bar_full: f32 = 1040.0
+            let fw = if bar_full * ratio < 4.0 { 4.0 } else if bar_full * ratio > bar_full { bar_full } else { bar_full * ratio }
             v.col_at("ab", i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
                 v.row("ah", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                     v.text("al", s.i18n.t(age_bucket_i18n_key(b.kind)), lbl_st)
@@ -2056,7 +2137,7 @@ priv fn draw_age_tab(s: AppState, mut v: ui.View<Msg>) {
                     v.text("am", "${format_size(b.total_size, s.size_unit, s.decimals)}  ·  ${s.i18n.tf1("analytics.filesUnit", "count", format_count(b.file_count))}", meta_st)
                     v.text("ap", format_percent(b.share_pct), pct_st)
                 }
-                v.row("abr", ui.Box { w: .Fixed { pt: 620.0 }, h: .Fixed { pt: 7.0 }, style: track_st }) { mut v =>
+                v.row("abr", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: track_st }) { mut v =>
                     v.rect("abf", ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 7.0 }, style: fill_st })
                 }
             }
@@ -2159,11 +2240,11 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>) {
             draw_switch_row(mut v, "o_adm", s.i18n.t("admin.alwaysAdmin"), s.always_admin, .ToggleAlwaysAdmin)
             v.text("s_ahint", s.i18n.t("admin.alwaysAdminHint"), hint_st)
 
-            v.row("s_exp", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("s_exp", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 draw_chip(mut v, "se_h", "HTML", false, .ExportReport { fmt: "html" })
                 draw_chip(mut v, "se_c", "CSV", false, .ExportReport { fmt: "csv" })
                 draw_chip(mut v, "se_j", "JSON", false, .ExportReport { fmt: "json" })
-                draw_chip(mut v, "se_m", "Markdown", false, .ExportReport { fmt: "md" })
+                draw_chip(mut v, "se_m", "MD", false, .ExportReport { fmt: "md" })
                 v.space()
                 if !s.is_admin {
                     draw_chip(mut v, "se_adm", s.i18n.t("nav.runAdmin"), true, .RestartAsAdmin)

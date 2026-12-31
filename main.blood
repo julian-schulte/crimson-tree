@@ -6,6 +6,7 @@ pub const WIN_H: f32 = 840.0
 struct CliArgs {
     screenshot: Option<str>
     screenshot_roots: Option<str>
+    screenshot_view: Option<(str, str)>
     no_auto_elevate: bool
     initial_path: str
 }
@@ -14,6 +15,7 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     let args = std.os.args()
     let screenshot: Option<str> = .None
     let screenshot_roots: Option<str> = .None
+    let screenshot_view: Option<(str, str)> = .None
     let no_auto_elevate = false
     let initial: Option<str> = .None
     let i: u64 = 0u64
@@ -29,6 +31,10 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
             screenshot_roots = .Some(args[i + 1u64].clone())
             i += 2u64
             continue
+        } else if a == "--screenshot-view" && i + 2u64 < args.len() {
+            screenshot_view = .Some((args[i + 1u64].clone(), args[i + 2u64].clone()))
+            i += 3u64
+            continue
         } else if a == "--no-auto-elevate" {
             no_auto_elevate = true
         } else if !a.starts_with("-") && initial is .None {
@@ -43,6 +49,7 @@ priv fn parse_cli() -> CliArgs needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     CliArgs {
         screenshot: move screenshot,
         screenshot_roots: move screenshot_roots,
+        screenshot_view: move screenshot_view,
         no_auto_elevate: no_auto_elevate,
         initial_path: move init_path,
     }
@@ -95,7 +102,7 @@ pub fn main() -> u8 {
         let cli = parse_cli()
         let exe_path = self_exe_path()
         let base_dir = std.sys.Env.var("CRIMSON_APP_DIR") ?? (parent_dir_path(exe_path) ?? current_dir_str())
-        let is_shot = (cli.screenshot is .Some(_)) || (cli.screenshot_roots is .Some(_))
+        let is_shot = (cli.screenshot is .Some(_)) || (cli.screenshot_roots is .Some(_)) || (cli.screenshot_view is .Some(_))
 
         // If user enabled "Always run as Administrator", elevate cleanly via Win32 ShellExecuteExW
         // and WAIT for the elevated window to close so parent launchers never see an immediate exit.
@@ -124,7 +131,33 @@ pub fn main() -> u8 {
         let app = AppState.init(cli.initial_path, exe_path, logo_img, is_shot)
 
         let scene = ui.Scene.open<Msg>(16384u64, WIN_W, WIN_H)
-        let text = ui.OutlineText { advance: 9.4 }
+        let text = ui.OutlineText { advance: 8.6 }
+
+        if cli.screenshot_view is .Some((view_name, shot_path)) {
+            if parent_dir_path(shot_path) is .Some(pdir) {
+                let _mk = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            match view_name {
+                "advanced" => {
+                    app.advanced_mode = true
+                    app.filter_drawer_open = true
+                    app.context_node = app.tree.root_id
+                }
+                "settings" => app.settings_open = true
+                "admin" => app.pre_scan_admin_path = .Some("C:\\")
+                "top100" => app.active_tab = .TopFiles
+                "filetypes" => app.active_tab = .FileTypes
+                "age" => { app.advanced_mode = true; app.active_tab = .Age }
+                _ => {}
+            }
+            for _ in 0..4u64 {
+                scene.invalidate()
+                let kind = scene.step_with(app, mut sh, text, draw_app)
+                let _ = sh.present_offscreen(mut scene, kind, false)
+            }
+            let ok = sh.screenshot(shot_path)
+            return if ok { 0u8 } else { 3u8 }
+        }
 
         if cli.screenshot_roots is .Some(shot_path) {
             if parent_dir_path(shot_path) is .Some(pdir) {
