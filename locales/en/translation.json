@@ -2,7 +2,7 @@
   "app": {
     "name": "CrimsonTree",
     "tagline": "Disk Space Analyzer",
-    "version": "v2.0.0"
+    "version": "v0.1.0"
   },
   "nav": {
     "back": "Back",

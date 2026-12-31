@@ -1,6 +1,6 @@
 [package]
 name = "crimson-tree"
-version = "2.0.0"
+version = "0.1.0"
 edition = "2021"
 description = "Build and launch bridge for CrimsonTree (100% Blood native GPU app)"
 publish = false

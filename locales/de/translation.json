@@ -2,7 +2,7 @@
   "app": {
     "name": "CrimsonTree",
     "tagline": "Speicherplatz-Analyzer",
-    "version": "v2.0.0"
+    "version": "v0.1.0"
   },
   "nav": {
     "back": "Zurück",

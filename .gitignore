@@ -1,8 +1,13 @@
-# Blood build outputs & local caches
+# Blood & release build outputs & local caches
 /target/
 target/
+/dist/
+dist/
 .blood/
 *.exe
+*.msi
+*.zip
+*.cab
 *.dll
 *.so
 *.dylib

@@ -38,7 +38,10 @@ blood lint
 blood test
 
 # Build native Windows GUI executable
-blood build crimson_tree.main -o crimson-tree.exe
+blood build crimson_tree.main --release --lto=thin -o crimson-tree.exe
+
+# Build installable Windows Release v0.1.0 (Setup.exe + Portable ZIP + SHA256SUMS)
+powershell -ExecutionPolicy Bypass -File .\installer\build-release.ps1
 
 # Run interactively
 ./crimson-tree.exe
