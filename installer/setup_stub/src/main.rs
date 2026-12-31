@@ -10,7 +10,7 @@ use std::os::windows::process::CommandExt;
 
 const PAYLOAD_ZIP: &[u8] = include_bytes!(env!("CRIMSON_PAYLOAD_ZIP"));
 const APP_NAME: &str = "CrimsonTree";
-const APP_VERSION: &str = "0.1.0";
+const APP_VERSION: &str = "0.2.0";
 const PUBLISHER: &str = "Julian Schulte";
 
 #[cfg(windows)]

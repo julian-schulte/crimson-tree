@@ -2,7 +2,7 @@
   "app": {
     "name": "CrimsonTree",
     "tagline": "Disk Space Analyzer",
-    "version": "v0.1.0"
+    "version": "v0.2.0"
   },
   "nav": {
     "back": "Back",
@@ -57,7 +57,7 @@
     "collapse": "Collapse All"
   },
   "search": {
-    "placeholder": "Search folders & files... (Ctrl+F)",
+    "placeholder": "Search... (Ctrl+F)",
     "clear": "Clear Search",
     "noMatches": "No folders or files match \"{{query}}\".",
     "matches_one": "{{count}} match",

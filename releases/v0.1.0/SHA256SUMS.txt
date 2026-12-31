@@ -1,2 +1,1 @@
-4b3b4d8812bce875d9c98321c2f6d733c61219d75dd0706abceec6a6da359b2e  CrimsonTree-0.1.0-Setup.exe
-f09de81794ed37448e16443d55d21a2fc05a9abaef4afeb543f96a2688993303  CrimsonTree-0.1.0-Portable-win64.zip
+0e17c0453a04ccdfde837d4218e74c8b549fd1972fb7ad6d8c918630d15a35c5  CrimsonTree-0.1.0-Setup.exe

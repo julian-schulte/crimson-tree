@@ -4,14 +4,14 @@
 
 # CrimsonTree
 
-> Modern local disk space analyzer (`v0.1.0`) written in **[Blood](https://blood-lang.org)** (toolchain `v0.0.28`) with native GPU UI (`pkg/ui` — Direct3D 12 + DirectWrite on Windows, Metal on macOS, Vulkan/wgpu on Linux), real-time non-blocking scanning, interactive squarified storage map, streaming SHA-256 duplicate detection, and `i18next` localization (EN/DE).
+> Modern local disk space analyzer (`v0.2.0`) written in **[Blood](https://blood-lang.org)** (toolchain `v0.0.28`) with native GPU UI (`pkg/ui` — Direct3D 12 + DirectWrite on Windows, Metal on macOS, Vulkan/wgpu on Linux), real-time non-blocking scanning, interactive squarified storage map, streaming SHA-256 duplicate detection, and `i18next` localization (EN/DE).
 
 Repository: [github.com/julian-schulte/crimson-tree](https://github.com/julian-schulte/crimson-tree)
 
 ## Download (Windows x64)
 
-- **Installer (v0.1.0):** [`releases/v0.1.0/CrimsonTree-0.1.0-Setup.exe`](releases/v0.1.0/CrimsonTree-0.1.0-Setup.exe) (self-contained Windows GUI setup — installs to `%LOCALAPPDATA%\Programs\CrimsonTree`, creates Start Menu & Desktop shortcuts with the CrimsonTree icon, and registers clean uninstall in Windows Settings -> Apps)
-- **Checksums:** [`releases/v0.1.0/SHA256SUMS.txt`](releases/v0.1.0/SHA256SUMS.txt)
+- **Installer (v0.2.0):** [`releases/v0.2.0/CrimsonTree-0.2.0-Setup.exe`](releases/v0.2.0/CrimsonTree-0.2.0-Setup.exe) (self-contained Windows GUI setup — installs to `%LOCALAPPDATA%\Programs\CrimsonTree`, creates Start Menu & Desktop shortcuts with the CrimsonTree icon, and registers clean uninstall in Windows Settings -> Apps)
+- **Checksums:** [`releases/v0.2.0/SHA256SUMS.txt`](releases/v0.2.0/SHA256SUMS.txt)
 
 ## Highlights
 
@@ -47,7 +47,7 @@ blood test
 # Build native Windows GUI executable
 blood build crimson_tree.main --release --lto=thin -o crimson-tree.exe
 
-# Build installable Windows Release v0.1.0 (Setup.exe + Portable ZIP + SHA256SUMS)
+# Build installable Windows Release v0.2.0 (Setup.exe + Portable ZIP + SHA256SUMS)
 powershell -ExecutionPolicy Bypass -File .\installer\build-release.ps1
 
 # Run interactively

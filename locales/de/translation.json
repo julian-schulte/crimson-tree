@@ -2,7 +2,7 @@
   "app": {
     "name": "CrimsonTree",
     "tagline": "Speicherplatz-Analyzer",
-    "version": "v0.1.0"
+    "version": "v0.2.0"
   },
   "nav": {
     "back": "Zurück",
@@ -57,7 +57,7 @@
     "collapse": "Alle schließen"
   },
   "search": {
-    "placeholder": "Ordner & Dateien suchen... (Strg+F)",
+    "placeholder": "Suchen... (Strg+F)",
     "clear": "Suche leeren",
     "noMatches": "Keine Ordner oder Dateien passen zu „{{query}}“.",
     "matches_one": "{{count}} Treffer",

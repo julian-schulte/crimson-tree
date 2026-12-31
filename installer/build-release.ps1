@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$Version = '0.1.0'
+$Version = '0.2.0'
 $AppDir = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $AppDir 'dist'
 $StageDir = Join-Path $DistDir "CrimsonTree-$Version-win64"
