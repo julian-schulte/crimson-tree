@@ -5,6 +5,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifndef FILE_ATTRIBUTE_RECALL_ON_OPEN
+#define FILE_ATTRIBUTE_RECALL_ON_OPEN 0x00040000
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#endif
+
 typedef struct {
     DWORD pid;
     HWND found;
@@ -34,6 +41,48 @@ static int utf8_to_wide(const uint8_t *src, size_t len, WCHAR *dst, int dst_cap)
     MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, dst, wlen);
     dst[wlen] = L'\0';
     return wlen;
+}
+
+static uint64_t fallback_alloc(uint64_t logical_size, uint64_t cluster_size) {
+    if (logical_size == 0) return 0;
+    if (logical_size < 700ULL) return logical_size;
+    if (cluster_size == 0) return logical_size;
+    uint64_t rem = logical_size % cluster_size;
+    return rem == 0 ? logical_size : logical_size + (cluster_size - rem);
+}
+
+/* Thread-safe Win32 physical on-disk allocated size (handles NTFS sparse, compressed, and cloud files). */
+uint64_t ct_allocated_size(
+    const uint8_t *path_utf8,
+    size_t path_len,
+    uint64_t logical_size,
+    uint64_t cluster_size
+) {
+    if (logical_size == 0) return 0;
+    WCHAR wpath[1024];
+    int wlen = utf8_to_wide(path_utf8, path_len, wpath, 1024);
+    if (wlen <= 0) return fallback_alloc(logical_size, cluster_size);
+
+    DWORD attr = GetFileAttributesW(wpath);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        return fallback_alloc(logical_size, cluster_size);
+    }
+
+    const DWORD special_mask = FILE_ATTRIBUTE_SPARSE_FILE
+        | FILE_ATTRIBUTE_COMPRESSED
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+    if ((attr & special_mask) != 0 || logical_size >= 1048576ULL) {
+        SetLastError(NO_ERROR);
+        DWORD hi = 0;
+        DWORD lo = GetCompressedFileSizeW(wpath, &hi);
+        if (lo != INVALID_FILE_SIZE || GetLastError() == NO_ERROR) {
+            return ((uint64_t)hi << 32) | (uint64_t)lo;
+        }
+    }
+    return fallback_alloc(logical_size, cluster_size);
 }
 
 int32_t ct_set_window_icon(const uint8_t *path_utf8, size_t path_len) {
@@ -119,28 +168,22 @@ int32_t ct_relaunch_admin(
 #include <stdint.h>
 #include <stddef.h>
 
+uint64_t ct_allocated_size(const uint8_t *path_utf8, size_t path_len, uint64_t logical_size, uint64_t cluster_size) {
+    (void)path_utf8; (void)path_len;
+    if (logical_size == 0 || cluster_size == 0) return logical_size;
+    uint64_t rem = logical_size % cluster_size;
+    return rem == 0 ? logical_size : logical_size + (cluster_size - rem);
+}
+
 int32_t ct_set_window_icon(const uint8_t *path_utf8, size_t path_len) {
-    (void)path_utf8;
-    (void)path_len;
+    (void)path_utf8; (void)path_len;
     return 0;
 }
 
-int32_t ct_is_admin(void) {
-    return 0;
-}
+int32_t ct_is_admin(void) { return 0; }
 
-int32_t ct_relaunch_admin(
-    const uint8_t *exe_utf8,
-    size_t exe_len,
-    const uint8_t *args_utf8,
-    size_t args_len,
-    int32_t wait_for_exit
-) {
-    (void)exe_utf8;
-    (void)exe_len;
-    (void)args_utf8;
-    (void)args_len;
-    (void)wait_for_exit;
+int32_t ct_relaunch_admin(const uint8_t *exe_utf8, size_t exe_len, const uint8_t *args_utf8, size_t args_len, int32_t wait_for_exit) {
+    (void)exe_utf8; (void)exe_len; (void)args_utf8; (void)args_len; (void)wait_for_exit;
     return 0;
 }
 #endif

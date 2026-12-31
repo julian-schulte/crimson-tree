@@ -191,7 +191,7 @@ test "squarified treemap preserves total area cleanly" {
 }
 
 test "async background scanner streams progress and cancels cleanly on large root" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinNative } {
         let req_ch = std.sync.Channel.unbounded<ScanRequest>()
         let upd_ch = std.sync.Channel.unbounded<ScanUpdate>()
         let active_gen = std.sync.Atomic.new<u64>(1u64)

@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 fn resolve_blood_binary() -> PathBuf {
+    let staged = PathBuf::from(env!("CRIMSON_BLOOD_BIN"));
+    if staged.is_file() {
+        return staged;
+    }
     let manifest_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crimson-tree.exe");
     if manifest_bin.is_file() {
         return manifest_bin;
@@ -107,7 +111,11 @@ fn launch_elevated(blood_bin: &PathBuf, args: &[OsString]) -> ExitCode {
 fn main() -> ExitCode {
     let blood_bin = resolve_blood_binary();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    match Command::new(&blood_bin).args(&args).status() {
+    match Command::new(&blood_bin)
+        .env("CRIMSON_APP_DIR", env!("CARGO_MANIFEST_DIR"))
+        .args(&args)
+        .status()
+    {
         Ok(st) => match st.code() {
             Some(code) => ExitCode::from((code & 0xFF) as u8),
             None => ExitCode::FAILURE,

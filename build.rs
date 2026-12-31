@@ -53,17 +53,24 @@ fn main() {
     embed_windows_icon(&manifest_dir);
 
     let blood = find_blood_bin();
-    let out_exe = manifest_dir.join("crimson-tree.exe");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let staged_exe = out_dir.join("crimson-tree-blood.exe");
     let status = Command::new(&blood)
         .current_dir(&manifest_dir)
         .args(["build", "crimson_tree.main", "-o"])
-        .arg(&out_exe)
+        .arg(&staged_exe)
         .status()
         .unwrap_or_else(|e| panic!("failed to invoke Blood compiler ({}): {e}", blood.display()));
 
     if !status.success() {
         panic!("blood build crimson_tree.main failed with status {status}");
     }
+
+    // Best-effort sync to app/crimson-tree.exe (never fails if an elevated copy is currently open)
+    let root_exe = manifest_dir.join("crimson-tree.exe");
+    let _ = std::fs::copy(&staged_exe, &root_exe);
+
+    println!("cargo:rustc-env=CRIMSON_BLOOD_BIN={}", staged_exe.display());
 }
 
 #[cfg(windows)]

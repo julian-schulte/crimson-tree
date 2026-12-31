@@ -168,7 +168,7 @@ pub fn AppState.init(
     screenshot_mode: bool,
 ) -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, WinNative } {
     let detected = detect_system_locale()
-    let base_dir = parent_dir_path(exe_path) ?? current_dir_str()
+    let base_dir = std.sys.Env.var("CRIMSON_APP_DIR") ?? (parent_dir_path(exe_path) ?? current_dir_str())
     let i18n = load_i18n(detected, base_dir)
     let is_admin = is_running_as_admin()
     let always_admin = load_always_admin()
@@ -349,7 +349,7 @@ priv fn AppState.init_selection_after_scan(mut a: AppState, denied: u64) {
     }
 }
 
-pub fn AppState.run_scan_sync(mut a: AppState, path: str) needs { std.sys.Fs, std.sys.Clock } {
+pub fn AppState.run_scan_sync(mut a: AppState, path: str) needs { std.sys.Fs, std.sys.Clock, WinNative } {
     let tree = scan_directory(path, a.drives)
     let denied = tree.access_denied_count()
     a.tree = move tree
@@ -973,31 +973,31 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
-    let side_st = v.style(ui.Style { bg: .Some(bg_sidebar()), pad: ui.Insets.all(16.0) })
-    let section_st = v.style(ui.Style { color: .Some(text_muted()), font: font_mono(10.5) })
+    let side_st = v.style(ui.Style { bg: .Some(bg_sidebar()), pad: ui.Insets.all(16.0), clip_children: true })
+    let section_st = v.style(ui.Style { color: .Some(text_muted()), font: font_semibold(11.0) })
     let brand_st = v.style(ui.Style { color: .Some(text_primary()), font: font_display(16.0) })
-    let tag_st = v.style(ui.Style { color: .Some(text_muted()), font: font_mono(10.0) })
+    let tag_st = v.style(ui.Style { color: .Some(text_muted()), font: font_regular(11.0) })
     let stamp_box = v.style(ui.Style { bg: .Some(crimson_primary()), radius: 2.0, pad: ui.Insets.xy(5.0, 1.5) })
     let stamp_txt = v.style(ui.Style { color: .Some(ink_on_red()), font: font_mono(9.5) })
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: 14.0, style: side_st }) { mut v =>
-        // Brand Lockup: Uploaded Blood Drop Tree Logo + CRIMSONTREE
-        v.row("brand", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        // Brand Lockup: Uploaded Blood Drop Tree Logo + CRIMSONTREE (ADMIN badge placed cleanly on tagline row)
+        v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             if !s.logo_img.is_none() {
                 v.image("logo", ui.Size { w: 32.0, h: 32.0 }, s.logo_img)
             } else {
                 v.rect("logo_fb", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { bg: .Some(crimson_primary()), radius: 4.0 }) })
             }
-            v.col("brand_txt", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
-                v.row("brand_line", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    v.text("name", "CRIMSONTREE", brand_st)
+            v.col("brand_txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("name", "CRIMSONTREE", brand_st)
+                v.row("tag_line", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                     if s.is_admin {
                         v.row("adm_stamp", ui.Box { w: .Hug, h: .Hug, style: stamp_box }) { mut v =>
                             v.text("adm_t", s.i18n.t("admin.badge"), stamp_txt)
                         }
                     }
+                    v.text("tagline", truncate_ellipsis(s.i18n.t("app.tagline"), if s.is_admin { 16u64 } else { 24u64 }), tag_st)
                 }
-                v.text("tagline", s.i18n.t("app.tagline"), tag_st)
             }
         }
 

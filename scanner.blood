@@ -84,10 +84,21 @@ pub fn detect_system_locale() -> Locale needs { std.sys.Env, std.sys.Process } {
     .En
 }
 
-extern service WinNative {
+shareable extern service WinNative {
     fn set_window_icon(path: [u8]) -> i32 = "ct_set_window_icon"
     fn is_admin() -> i32 = "ct_is_admin"
     fn relaunch_admin(exe: [u8], args: [u8], wait_for_exit: i32) -> i32 = "ct_relaunch_admin"
+    fn allocated_size(path: [u8], logical_size: u64, cluster_size: u64) -> u64 = "ct_allocated_size"
+}
+
+/// Returns true physical on-disk allocated bytes on Windows (exact for NTFS sparse, compressed & cloud files).
+pub fn file_allocated_bytes(path: str, logical_size: u64, cluster_size: u64) -> u64 needs { WinNative } {
+    if logical_size == 0u64 { return 0u64 }
+    if std.os.target_os() == 2u8 {
+        let b = std.bytes.of_str(path)
+        return WinNative.allocated_size(b.view_of(), logical_size, cluster_size)
+    }
+    if logical_size < 700u64 { logical_size } else { round_up_block(logical_size, cluster_size) }
 }
 
 /// Returns true if the current process runs with Administrator privileges on Windows (native Win32 token check).
@@ -403,7 +414,7 @@ pub enum ScanUpdate {
 }
 
 /// Scans `root_path` iteratively (stack-safe, cycle-safe) for synchronous callers (`--screenshot` & tests).
-pub fn scan_directory(root_path: str, drives: Vec<DriveInfo>) -> ScanTree needs { std.sys.Fs, std.sys.Clock } {
+pub fn scan_directory(root_path: str, drives: Vec<DriveInfo>) -> ScanTree needs { std.sys.Fs, std.sys.Clock, WinNative } {
     let dummy_gen = std.sync.Atomic.new<u64>(1u64)
     let dummy_ch = std.sync.Channel.new<ScanUpdate>(1u64)
     let dummy_sink = dummy_ch.sink()
@@ -419,7 +430,7 @@ pub fn scan_worker(
     req_ch: std.sync.Channel<ScanRequest>,
     upd_sink: std.sync.Sink<ScanUpdate>,
     active_gen: std.sync.Atomic<u64>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, WinNative } {
     loop {
         let req = try { req_ch.recv()? } catch {
             std.sync.ChannelClosed { .. } => break
@@ -509,7 +520,7 @@ priv fn scan_directory_core(
     active_gen: std.sync.Atomic<u64>,
     upd_sink: std.sync.Sink<ScanUpdate>,
     emit_progress: bool,
-) -> ScanTree needs { std.sys.Fs, std.sys.Clock } {
+) -> ScanTree needs { std.sys.Fs, std.sys.Clock, WinNative } {
     let timer = std.time.Timer.start()
     let norm_root = normalize_windows_path(root_path)
     let tree = ScanTree.empty(norm_root)
@@ -741,7 +752,8 @@ priv fn scan_directory_core(
                     }
                     if st.kind is .Symlink { continue }
                     let fsize = st.len
-                    let falloc = if fsize < 700u64 { fsize } else { round_up_block(fsize, tree.cluster_size) }
+                    let falloc = file_allocated_bytes(child_path, fsize, tree.cluster_size)
+                    let fcomp = fsize > 0u64 && falloc < fsize
                     let fopt = round_up_block(fsize, ISO_SECTOR_BYTES)
                     let fmod = st.modified.ns / 1000000000
                     let fcre = st.changed.ns / 1000000000
@@ -766,7 +778,7 @@ priv fn scan_directory_core(
                         modified_sec: fmod,
                         created_sec: fcre,
                         attr_string: attrs,
-                        is_compressed: false,
+                        is_compressed: fcomp,
                         is_partially_compressed: false,
                         extension: move ext,
                         file_type: move ftype,

@@ -162,9 +162,9 @@ pub fn column_i18n_key(col: ColumnId) -> str {
 
 pub fn column_width(col: ColumnId) -> f32 {
     match col {
-        .Size | .Allocated | .Optical | .AvgSize => 94.0
-        .Files => 92.0
-        .Folders => 84.0
+        .Size | .Allocated | .Optical | .AvgSize => 108.0
+        .Files => 108.0
+        .Folders => 88.0
         .Percent => 144.0
         .Modified => 104.0
         .Compression | .DirLevel | .PathLen => 68.0

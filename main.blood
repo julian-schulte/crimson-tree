@@ -94,7 +94,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, WinNative } {
         let cli = parse_cli()
         let exe_path = self_exe_path()
-        let base_dir = parent_dir_path(exe_path) ?? current_dir_str()
+        let base_dir = std.sys.Env.var("CRIMSON_APP_DIR") ?? (parent_dir_path(exe_path) ?? current_dir_str())
         let is_shot = (cli.screenshot is .Some(_)) || (cli.screenshot_roots is .Some(_))
 
         // If user enabled "Always run as Administrator", elevate cleanly via Win32 ShellExecuteExW
