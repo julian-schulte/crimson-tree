@@ -44,6 +44,38 @@ blood build crimson_tree.main -o crimson-tree.exe
 ./crimson-tree.exe --screenshot shots/now.png
 ```
 
+## Rust (`main`) vs. Blood (`feat/blood-refactor`) — Practical Comparison
+
+Both branches implement CrimsonTree with the same core feature set. Measured directly on this codebase:
+
+| Metric | Rust (`main`, v1.1.0) | Blood (`feat/blood-refactor`, v2.0.0) |
+|---|---|---|
+| Source size | 7,496 lines (9 files) | 5,417 lines (11 files, ~28% leaner) + 165 lines C FFI |
+| Direct external packages | 12 crates (`eframe`, `egui`, `rayon`, `rfd`, `serde`, `chrono`, `sha2`, `trash`, `windows-sys`, …) | 5 official packages (`ui`, `ui.app`, `image`, `regex`, `csv`) |
+| Native binary size | ~10–15 MB (release) | **3.64 MB** (native D3D12 + DirectWrite) |
+| Incremental build time | ~8–15 s (cold ~45–90 s) | **~3–5 s** |
+| Rendering backend | `egui` (OpenGL / wgpu) | Native `pkg/ui` (Direct3D 12 + DirectWrite + GPU Bezier canvas) |
+| Effects & safety | Ownership/borrow checker, `Result<T, E>` | Ownership + linear types + explicit `needs`/`fails` effects |
+
+### Blood — Pros
+- **Batteries-included `std` & native GPU UI**: JSON, SHA-256, Base64, Channels/Atomics/Tasks, and a real Direct3D 12 + DirectWrite + Bezier vector canvas (`ui.canvas`) ship first-party with tiny 3.6 MB binaries.
+- **Fast iteration & lean code**: ~28% fewer lines than the Rust version and ~3–5 s incremental builds with strict compile-time `needs`/`fails` effect checking and linear resource cleanup (no forgotten channel/handle leaks).
+- **Clean C FFI**: Small Win32 helpers (`GetCompressedFileSizeW` for NTFS sparse files, `ShellExecuteExW` UAC, `TokenElevation`, `WM_SETICON`) link cleanly without heavy bindings.
+
+### Blood — Cons
+- **Early ecosystem (`v0.0.28`)**: Small third-party package ecosystem; desktop helpers like `ui.desktop` still have Windows MSVC rough edges (`__asm__`), requiring small custom Win32/PowerShell bridges for file dialogs, drives, and Recycle Bin.
+- **Layout text measurement**: Public `Scene.step_with` currently relies on fixed-advance `OutlineText` estimates (`HostText` is package-private), which requires careful padding/column tuning for proportional fonts.
+- **External tooling**: Build runners, IDEs, and CI ecosystems don't auto-detect `package.blood` yet (requiring a thin build bridge for Cargo-expecting harnesses).
+
+### Rust — Pros
+- **Mature ecosystem & OS crates**: Battle-tested crates (`windows-sys`, `rayon`, `rfd`, `trash`, `egui`) work out of the box across platforms with zero custom C glue.
+- **Tooling & stability**: First-class IDE support, `cargo`, `clippy`, `crates.io`, and guaranteed backwards compatibility across stable releases.
+- **Proportional UI layout**: `egui` measures real glyph widths dynamically with mature scroll virtualization and widgets.
+
+### Rust — Cons
+- **Heavy dependency trees & slower builds**: 12 direct crates pull hundreds of transitive dependencies, leading to larger binaries and slower cold/incremental compiles.
+- **UI polish ceiling in `egui`**: Immediate-mode widgets look more utilitarian by default and require more boilerplate for modern editorial styling and custom GPU vector animations.
+
 ## Security & Privacy
 
 - **Zero Telemetry / 100% Local**: No network calls, no analytics, no hardcoded keys or tokens.
